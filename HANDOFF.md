@@ -8,9 +8,11 @@ Linux/NAS portability prepared but not yet installed on the NAS.
 
 ## Snapshot (2026-12-18)
 
-- Repository: `Yoyonagi/Hermes-Vibe-Stock` (public after the v0.5.0 release, `main`). Latest pushed
-  baseline before v0.5.0 is `37f9427` (v0.4.0); v0.5.0 is the current work on
-  disk and is being staged/committed from `%USERPROFILE%\Hermes\projects\vibe-stock`.
+- Repository: `Yoyonagi/Hermes-Vibe-Stock` (**public**, `main`). v0.5.0 is
+  published at commit `5d81adc` with GitHub release
+  https://github.com/Yoyonagi/Hermes-Vibe-Stock/releases/tag/v0.5.0 (source
+  archive only). Local checkout: `%USERPROFILE%\Hermes\projects\vibe-stock`.
+  v0.4.0 baseline was `37f9427`.
 - Runtime on this PC: official unmodified `mistral-vibe==3.2.4` in
   `%USERPROFILE%\Hermes\tools\vibe-stock`, profile in its `profile/` sibling.
 - Installed provider: `%LOCALAPPDATA%\hermes\plugins\vibe-stock` (v0.5.0,
@@ -20,9 +22,17 @@ Linux/NAS portability prepared but not yet installed on the NAS.
   enabled); Desktop UI reload/visual check still needs a human.
 - NAS: separate QNAP Container Station Hermes instance (Debian 13, x86_64,
   Hermes 1.0.4, Python 3.14.9, uid 10000, no sudo, `/opt/data` persistent).
-  Vibe Stock is **not installed there yet**. See `CHAT_INSTALL.md`.
+  Vibe Stock v0.5.0 **is installed, signed in and verified there** in the
+  SFW profile: public repo cloned to `/opt/data/projects/vibe-stock`, official
+  Vibe in `/opt/data/tools/vibe-stock`, provider enabled/hot-loaded in
+  `/opt/data/profiles/sfw/plugins/vibe-stock`. Device sign-in returned
+  `SIGNED_IN: yes`; one cheap Nano test returned `42` for 17+25 with 0 tool
+  calls; allowance probe showed plan INDIVIDUAL, both PAYG flags false and API
+  usage 0.0%. Default model/provider was not changed by the install (the SFW
+  profile was already on opencode-go/deepseek before the install). See
+  `CHAT_INSTALL.md`.
 - Current allowance snapshot (read-only probe, total since first tests):
-  Vibe ~€254.90 / €255 left (0.039565% used ≈ €0.101 total); API
+  Vibe ~€254.90 / €255 left (last probe 0.040823% used on NAS ≈ €0.104 total); API
   €25.50 / €25.50 left (0.0% used); plan INDIVIDUAL; both PAYG flags false;
   reset 2027-01-17 01:00 Europe/Paris. Total is tiny but non-zero; ask before
   live sweeps. Do not spend further allowance on this handoff.
@@ -194,24 +204,24 @@ warns. The warning is informational only; there is no hard spending cap.
 
 ## Next steps (priority order)
 
-1. **Land v0.5.0 cleanly:** get independent review passing, fix any concrete
-   blocker, `git commit`/push to `Yoyonagi/Hermes-Vibe-Stock`, package
-   a source archive (no `.venv`, profile, cache, pycache, or logs). Update
-   README/CHANGELOG if behavior changes.
+1. **v0.5.0 is published (commit `5d81adc`):** public repo + GitHub release
+   done, source archive excludes environment/profile/cache/logs. The long
+   final independent precommit reviewer was interrupted before returning a
+   verdict; earlier targeted reviews and all offline/live checks below stand.
+   A fresh independent review after any further code change is still wise.
 2. **Owner-visible Windows checks:** have the owner press Ctrl+K → Reload
    desktop plugins; confirm the **Vibe diagnostics** pane renders and the
    low-allowance warning threshold changes. If needed, restart Hermes Desktop
    only (not a core patch). Try one interactive approval/deny and Desktop Stop
    when convenient, reading only sanitized logs.
-3. **NAS chat-only install (not done):** use `CHAT_INSTALL.md`; source is a
-   private repo, so either make repo public (requires owner decision) or have
-   owner upload a source archive into the NAS chat; never ask for GitHub/OAuth
-   tokens. Confirm `$HERMES_HOME=/opt/data/profiles/sfw` and install profile
-   policy; run `install.py --install` in background (pip may take minutes);
-   run `vibe_login.py` and relay `OPEN_URL`/`ENTER_CODE` only; run `usage.py`
-   to confirm INDIVIDUAL/PAYG false; enable only `vibe-stock`; one cheap Nano
-   test; then default unchanged. NAS is Hermes 1.0.4; verify validation/CLI
-   compatibility before assuming 1.0.6 tests map exactly.
+3. **NAS chat-only install (done):** public clone, `install.py --install`,
+   `hermes plugins enable vibe-stock`, device sign-in (`SIGNED_IN: yes`),
+   read-only allowance probe (INDIVIDUAL, both PAYG false, API 0.0%), and ONE
+   cheap Nano check returning `42` all passed on the SFW agent. `/opt/data`
+   is persistent; `$HOME` there can be a stale non-Linux path, so keep using
+   explicit `/opt/data/...` paths (`install.py` now defaults to
+   `/opt/data/tools/vibe-stock` when `/opt/data` exists). Do not run live
+   sweeps; the NAS agent and owner can use Nano/Flash in a new chat now.
 4. **Spend control and real-world soak:** use Flash/Nano naturally for a few
    days before adding more features. Look at actual token/latency/allowance
    deltas, compaction behavior and whether prewarm helps; avoid live benchmark
