@@ -1,5 +1,6 @@
 """Bounded stock Vibe ACP sessions; Hermes owns durable history."""
 
+import atexit
 import base64
 import json
 import logging
@@ -9,7 +10,7 @@ import re
 import subprocess
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -18,9 +19,12 @@ from agent.acp_openai_bridge import (
     completion_to_stream_chunks,
 )
 
-from . import warm
+from . import diagnostics, warm
+from .isolation import check_workspace, isolated_workspace
 
-EXE = Path.home() / "Hermes/tools/vibe-stock/Scripts/vibe-acp.exe"
+VENV = Path.home() / "Hermes/tools/vibe-stock"
+EXE = VENV / ("Scripts/vibe-acp.exe" if os.name == "nt" else "bin/vibe-acp")
+CLI = EXE.with_name("vibe.exe" if os.name == "nt" else "vibe")
 KEYS = {
     "SYSTEMROOT",
     "WINDIR",
@@ -148,12 +152,128 @@ def explain(message):
         v in s
         for v in ("missing api key", "401", "unauthorized", "authentication required")
     ):
-        return f"Sign in with {EXE.with_name('vibe.exe')} --setup"
+        return f"Sign in with {CLI} --setup"
     if any(v in s for v in ("quota", "allowance", "usage limit", "402")):
         return "Check Vibe allowance and reset with hermes quota vibe. No direct API retry."
     if "429" in s or "rate limit" in s:
         return "Vibe rate limit; wait before retrying."
     return str(message)[:400]
+
+
+@contextmanager
+def transport():
+    with isolated_workspace(Path(child_env()["VIBE_HOME"])) as cwd:
+        if not EXE.is_file():
+            raise RuntimeError("Missing official Vibe ACP executable: " + str(EXE))
+        proc = subprocess.Popen(
+            [str(EXE)],
+            cwd=str(cwd),
+            env=child_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        try:
+            yield cwd, proc
+        finally:
+            if proc.poll() is None:
+                ACPClient._terminate_process(proc)
+            for pipe in (proc.stdin, proc.stdout):
+                with suppress(OSError):
+                    pipe.close()
+
+
+_spare = None
+_spare_lock = threading.Lock()
+
+
+def take_spare(expected=None):
+    global _spare
+    with _spare_lock:
+        if _spare is None or (expected is not None and _spare[0] is not expected):
+            return None
+        stack, pair, timer = _spare
+        _spare = None
+    timer.cancel()
+    if expected is not None or pair[1].poll() is not None:
+        stack.close()
+        return None
+    return stack, pair
+
+
+def prewarm():
+    # Start interpreter imports only; no ACP session, credentials or tools attached.
+    global _spare
+    with _spare_lock:
+        if _spare is not None:
+            return
+        stack = ExitStack()
+        try:
+            pair = stack.enter_context(transport())
+            timer = threading.Timer(30, take_spare, args=(stack,))
+            timer.daemon = True
+            _spare = stack, pair, timer
+            timer.start()
+        except (RuntimeError, OSError):
+            _spare = None
+            stack.close()
+
+
+def drain_spare():
+    result = take_spare()
+    if result:
+        result[0].close()
+
+
+atexit.register(drain_spare)
+
+
+class ManagedStream:
+    """Hermes may close from its monitor while the worker is in next()."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.closed = False
+        self.owner = None
+
+    @contextmanager
+    def bind(self, owner):
+        with self.lock:
+            if self.closed:
+                raise InterruptedError("Closed before prompt")
+            self.owner = owner
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.owner = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.closed:
+            raise StopIteration
+        chunk = next(self.chunks)
+        if self.closed:
+            self.chunks.close()
+            raise StopIteration
+        return chunk
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            if self.owner is not None:
+                self.owner.cancel()
+        # On an executing generator, cancellation wakes the worker to unwind it.
+        with suppress(ValueError):
+            self.chunks.close()
 
 
 class Client(ACPClient):
@@ -167,7 +287,7 @@ class Client(ACPClient):
     @contextmanager
     def bound(self, owner):
         with self._active_process_lock:
-            if self.is_closed:
+            if self.is_closed or self.cancelled.is_set():
                 raise RuntimeError("Client closed")
             self.owners.add(owner)
         try:
@@ -188,9 +308,12 @@ class Client(ACPClient):
         super().close()
 
     def cancel(self):
-        if self.cancelled.is_set():
-            return
-        self.cancelled.set()
+        with self._active_process_lock:
+            if self.cancelled.is_set():
+                return
+            self.cancelled.set()
+            for owner in self.owners:
+                owner.cancel()
         if self.notify:
             with suppress(OSError, ValueError):
                 self.notify()
@@ -203,21 +326,19 @@ class Client(ACPClient):
 
     @contextmanager
     def connect(self, timeout, servers=None):
+        profile = Path(child_env()["VIBE_HOME"])
+        spare = take_spare()
+        with spare[0] if spare else ExitStack() as stack:
+            cwd, proc = spare[1] if spare else stack.enter_context(transport())
+            check_workspace(profile, cwd)
+            with self._connect_isolated(
+                timeout, servers, profile, cwd, proc
+            ) as connection:
+                yield connection
+
+    @contextmanager
+    def _connect_isolated(self, timeout, servers, profile, cwd, proc):
         deadline = time.monotonic() + timeout
-        if not EXE.is_file():
-            raise RuntimeError("Missing official Vibe ACP executable: " + str(EXE))
-        proc = subprocess.Popen(
-            [str(EXE)],
-            cwd=self._acp_cwd,
-            env=child_env(),
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-        )
         with self._active_process_lock:
             self.proc = proc
             self._active_processes.add(proc)
@@ -242,6 +363,8 @@ class Client(ACPClient):
 
         def rpc(method, **params):
             nonlocal seq, deadline
+            if method in ("session/new", "session/prompt"):
+                check_workspace(profile, cwd)
             if method == "session/prompt":
                 deadline = time.monotonic() + getattr(self, "turn_timeout", timeout)
             seq += 1
@@ -301,10 +424,10 @@ class Client(ACPClient):
             call(
                 "initialize",
                 protocolVersion=1,
-                clientCapabilities={},
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.3.0"},
+                clientCapabilities={"session": {"compaction": {}}},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.4.0"},
             )
-            session = call("session/new", cwd=self._acp_cwd, mcpServers=servers or [])
+            session = call("session/new", cwd=str(cwd), mcpServers=servers or [])
             self.notify = lambda: send(
                 method="session/cancel", params={"sessionId": session["sessionId"]}
             )
@@ -326,7 +449,16 @@ class Client(ACPClient):
             return values(options(session)["model"])
 
     def events(
-        self, model, messages, effort, timeout, tools, choice, *, stream_tool_text=False
+        self,
+        model,
+        messages,
+        effort,
+        timeout,
+        tools,
+        choice,
+        *,
+        stream_tool_text=False,
+        control=None,
     ):
         sid = warm.session_id()
         key = (
@@ -334,12 +466,12 @@ class Client(ACPClient):
             if sid
             else None
         )
-        with warm.lease(key, messages) as (item, tail):
+        with warm.lease(key, messages, sid=sid) as (item, tail):
             prompt = blocks(tail or messages, tools, choice)
             check_images(model, prompt)
             if not tail:
                 item.owner = type(self)(acp_cwd=self._acp_cwd)
-            with self.bound(item.owner):
+            with self.bound(item.owner), (control or ManagedStream()).bind(item.owner):
                 if not tail:
                     item.start(self, tools, timeout, model, effort, select)
                 item.owner.turn_timeout = timeout
@@ -362,8 +494,14 @@ class Client(ACPClient):
                         event = next(it)
                     except StopIteration as end:
                         result = end.value
+                        item.metrics.usage(result.get("usage"))
                         break
-                    if not h.calls:
+                    item.metrics.event(event)
+                    # Hide the MCP queue acknowledgement, never Vibe's separate thought channel.
+                    if (
+                        not h.calls
+                        or event.get("sessionUpdate") == "agent_thought_chunk"
+                    ):
                         if event.get("sessionUpdate") == "agent_message_chunk":
                             parts.append((event.get("content") or {}).get("text", ""))
                         yield event
@@ -374,6 +512,10 @@ class Client(ACPClient):
                 if stop == "end_turn" and (parts or calls):
                     visible = "".join(parts) if not calls or stream_tool_text else ""
                     item.mark = warm.checkpoint(messages, visible, calls)
+        if sid:
+            logging.getLogger(__name__).info(
+                "Vibe ACP session totals %s", diagnostics.snapshot(sid)
+            )
         yield {"sessionUpdate": "done", "result": result, "handoff": calls}
 
     def _create_chat_completion(
@@ -419,6 +561,7 @@ class Client(ACPClient):
         effort = reasoning_effort or (
             reasoning.get("effort") if isinstance(reasoning, dict) else None
         )
+        control = ManagedStream()
         events = self.events(
             model,
             messages,
@@ -427,9 +570,13 @@ class Client(ACPClient):
             tools,
             tool_choice,
             stream_tool_text=stream and not required,
+            control=control,
         )
         chunks = convert(events, model, allowed, stream, required)
-        return chunks if stream else next(chunks)
+        if not stream:
+            return next(chunks)
+        control.chunks = chunks
+        return control
 
 
 def select(session, call, model, effort):

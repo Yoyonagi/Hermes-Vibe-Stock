@@ -1,42 +1,128 @@
 """Install the model provider only. Never edit credentials or select a default."""
 
 import argparse
+import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 VERSION = "3.2.4"
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "vibe_stock"
-HOME = Path(
-    os.environ.get("HERMES_HOME") or Path(os.environ["LOCALAPPDATA"]) / "hermes"
-)
+
+
+def hermes_home(home, env, windows):
+    if env.get("HERMES_HOME"):
+        return Path(env["HERMES_HOME"]).expanduser()
+    if windows:
+        return Path(env.get("LOCALAPPDATA") or home / "AppData/Local") / "hermes"
+    return home / ".hermes"
+
+
+def commands(venv, windows):
+    folder = venv / ("Scripts" if windows else "bin")
+    suffix = ".exe" if windows else ""
+    return tuple(folder / (name + suffix) for name in ("python", "vibe-acp", "vibe"))
+
+
+HOME = hermes_home(Path.home(), os.environ, os.name == "nt")
 TARGET = HOME / "plugins/vibe-stock"
 VENV = Path.home() / "Hermes/tools/vibe-stock"
-PY = VENV / "Scripts/python.exe"
-FILES = ("bridge.py", "warm.py", "handoff.py", "__init__.py", "plugin.yaml")
+PY, ACP, CLI = commands(VENV, os.name == "nt")
+FILES = (
+    "diagnostics.py",
+    "isolation.py",
+    "bridge.py",
+    "warm.py",
+    "handoff.py",
+    "__init__.py",
+    "plugin.yaml",
+)
+
+
+def local_versions():
+    if not PY.is_file():
+        return None, platform.python_version()
+    probe = """
+import json, platform
+from importlib.metadata import PackageNotFoundError, version
+try:
+    installed = version('mistral-vibe')
+except PackageNotFoundError:
+    installed = None
+print(json.dumps([installed, platform.python_version()]))
+"""
+    return json.loads(
+        subprocess.check_output([str(PY), "-IB", "-c", probe], text=True, timeout=10)
+    )
+
+
+def check_updates():
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+    except ImportError:
+        try:
+            from pip._vendor.packaging.specifiers import SpecifierSet
+            from pip._vendor.packaging.version import Version
+        except ImportError:
+            raise SystemExit(
+                "Use a Python with packaging or pip for --check-updates"
+            ) from None
+
+    try:
+        url = "https://pypi.org/pypi/mistral-vibe/json"
+        with urllib.request.urlopen(url, timeout=10) as response:
+            info = json.load(response)["info"]
+        if info["name"] != "mistral-vibe" or info["yanked"] is not False:
+            raise ValueError("unexpected package or yanked release")
+        latest = Version(info["version"])
+        installed, python = local_versions()
+        requires = info.get("requires_python")
+        compatibility = "unknown"
+        if requires is not None and not isinstance(requires, str):
+            raise ValueError("invalid Requires-Python")
+        if requires:
+            compatibility = (
+                "compatible" if python in SpecifierSet(requires) else "incompatible"
+            )
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        raise SystemExit(f"Update check failed: {exc}") from None
+
+    pin = Version(VERSION)
+    status = (
+        "matches pin"
+        if latest == pin
+        else ("newer; unverified" if latest > pin else "older; unverified")
+    )
+    print(f"mistral-vibe installed: {installed or 'missing'}; provider pin: {pin}")
+    if installed and installed != VERSION:
+        print("Warning: installed CLI differs from the provider pin; unverified.")
+    print(f"PyPI: {latest} ({status}); Requires-Python: {requires or 'unknown'}")
+    print(f"{'Venv' if PY.is_file() else 'Host'} Python {python}: {compatibility}")
+    print("Metadata only. No ACP or dependency tests. No changes made.")
 
 
 def check():
-    if not PY.is_file() or not (PY.parent / "vibe-acp.exe").is_file():
+    if not PY.is_file() or not ACP.is_file():
         raise SystemExit("Missing CLI. Run install.py --install or --repair-cli")
-    version = subprocess.check_output(
-        [
-            str(PY),
-            "-I",
-            "-c",
-            'from importlib.metadata import version;print(version("mistral-vibe"))',
-        ],
-        text=True,
-    ).strip()
+    version, _ = local_versions()
     if version != VERSION:
         raise SystemExit(
             "Expected Vibe "
             + VERSION
             + "; found "
-            + version
+            + (version or "missing")
             + ". Review before --repair-cli."
         )
     subprocess.run([str(PY), "-I", "-m", "pip", "check"], check=True)
@@ -49,12 +135,19 @@ def check():
     print("Verified Vibe", version, "and provider files:", TARGET)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group(required=True)
     for option in ("--check", "--install", "--repair-cli"):
         mode.add_argument(option, action="store_true")
-    args = p.parse_args()
+    mode.add_argument(
+        "--check-updates",
+        action="store_true",
+        help="Compare PyPI metadata with the CLI pin and Python; never install",
+    )
+    args = p.parse_args(argv)
+    if args.check_updates:
+        return check_updates()
     if args.install and TARGET.exists():
         raise SystemExit("Refusing to overwrite an existing plugin")
     if args.install or args.repair_cli:
@@ -83,20 +176,26 @@ if __name__ == "__main__":
                 fp.write('enabled_tools = ["hermes_*", "mcp_hermes_*"]\n')
         import tomllib
 
-        if tomllib.loads(cfg.read_text(encoding="utf8")).get("enabled_tools") != [
-            "hermes_*",
-            "mcp_hermes_*",
-        ]:
+        settings = tomllib.loads(cfg.read_text(encoding="utf8"))
+        if settings.get("enabled_tools") != ["hermes_*", "mcp_hermes_*"] or settings.get(
+            "mcp_servers"
+        ):
             raise SystemExit(
-                "Existing isolated Vibe settings differ. Review enabled_tools in "
-                + str(cfg)
+                "Existing isolated Vibe settings differ. "
+                f"Review enabled_tools and mcp_servers in {cfg}"
             )
         TARGET.mkdir(parents=True)
         for name in FILES:
             shutil.copy2(SRC / name, TARGET / name)
         print(
-            "Sign in with",
-            PY.parent / "vibe.exe",
+            "Set VIBE_HOME to",
+            VENV / "profile",
+            "and sign in with",
+            CLI,
             "--setup; then run hermes plugins enable vibe-stock --no-allow-tool-override",
         )
     check()
+
+
+if __name__ == "__main__":
+    main()

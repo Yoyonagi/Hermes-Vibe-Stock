@@ -77,7 +77,7 @@ class Reliability(TestCase):
             patch("sys.argv", [str(path), "--repair-cli"]),
             patch.object(Path, "is_file", return_value=True),
             patch("subprocess.run") as run,
-            patch("subprocess.check_output", return_value="missing"),
+            patch("subprocess.check_output", return_value='[null,"3.14.10"]'),
             self.assertRaisesRegex(SystemExit, "Expected Vibe"),
         ):
             runpy.run_path(str(path), run_name="__main__")

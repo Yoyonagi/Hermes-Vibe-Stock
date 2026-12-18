@@ -47,6 +47,16 @@ class Stock(ProviderProfile):
         return ({}, {"reasoning_effort": target}) if target in levels else ({}, {})
 
     def create_client(self, **kwargs):
+        import os
+
+        if os.environ.get("HERMES_VIBE_PREWARM") == "1":
+            from . import warm
+            from .bridge import prewarm
+
+            with warm.lock:
+                cold = not warm.idle
+            if cold:
+                prewarm()
         return Client(**kwargs)
 
     def fetch_models(self, **kwargs):

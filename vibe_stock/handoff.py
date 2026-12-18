@@ -56,7 +56,7 @@ class Handoff:
                 if v in ("2025-03-26", "2025-06-18", "2025-11-25")
                 else "2025-11-25",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hermes", "version": "0.3.0"},
+                "serverInfo": {"name": "hermes", "version": "0.4.0"},
                 "instructions": "These functions request execution by Hermes. Batch up to four independent read-only lookups. Other actions must be requested alone. Then stop.",
             }
         if method == "ping":

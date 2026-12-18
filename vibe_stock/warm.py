@@ -7,6 +7,7 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager
 
+from .diagnostics import Turn
 from .handoff import Handoff
 
 
@@ -21,6 +22,19 @@ def session_id():
 
     v = _SESSION_ID.get(None)
     return v if isinstance(v, str) and v else None
+
+
+def summary_marker(messages):
+    # Hermes may strip internal metadata before sending a provider request.
+    for msg in reversed(messages):
+        content = msg.get("content")
+        if msg.get("_compressed_summary") or (
+            msg.get("role") in ("system", "user", "assistant", "developer")
+            and isinstance(content, str)
+            and content.startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:"))
+        ):
+            return digest(msg)
+    return None
 
 
 def checkpoint(messages, text, calls):
@@ -65,6 +79,8 @@ def delta(mark, messages):
             return None
         if len(messages) != n + 2 or messages[-1].get("role") != "user":
             return None
+    if summary_marker(messages[n:]) is not None:
+        return None
     return messages[n + 1 :]
 
 
@@ -114,7 +130,8 @@ atexit.register(drain)
 
 
 @contextmanager
-def lease(key, messages):
+def lease(key, messages, *, sid=None):
+    metrics = Turn(sid)
     with lock:
         item = idle.pop(key, None)
     tail = None
@@ -129,14 +146,25 @@ def lease(key, messages):
         if not tail:
             item.close()
             item = None
-    item = item or Lease()
+    if not item:
+        item = Lease()
+        metrics.summary = summary_marker(messages)
     item.mark = None
+    item.metrics = metrics
+    metrics.counts["warm_hits"] = int(bool(tail))
     try:
         yield item, tail
     except BaseException:
+        metrics.finish(True)
         item.close()
         raise
-    if not key or not item.mark:
+    metrics.finish(False)
+    if (
+        not key
+        or not item.mark
+        or metrics.counts["acp_compactions"]
+        or (hasattr(item, "owner") and item.owner.cancelled.is_set() is True)
+    ):
         item.close()
         return
     item.turns += 1
