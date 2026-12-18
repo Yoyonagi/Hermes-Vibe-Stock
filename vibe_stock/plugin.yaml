@@ -1,0 +1,5 @@
+name: vibe-stock
+kind: model-provider
+version: 0.3.0
+description: Mistral Vibe via official Windows ACP CLI
+author: Yona (local)

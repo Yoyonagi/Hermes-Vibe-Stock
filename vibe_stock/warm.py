@@ -1,0 +1,154 @@
+"""Bounded idle-only leases. Never share an active conversation or trust ambient env IDs."""
+
+import atexit
+import hashlib
+import json
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+
+from .handoff import Handoff
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, default=str, ensure_ascii=False).encode()
+    ).digest()
+
+
+def session_id():
+    from gateway.session_context import _SESSION_ID
+
+    v = _SESSION_ID.get(None)
+    return v if isinstance(v, str) and v else None
+
+
+def checkpoint(messages, text, calls):
+    return (
+        len(messages),
+        digest(messages),
+        digest(text if calls else text.strip()),
+        tuple(c.id for c in calls),
+        digest([(c.function.name, c.function.arguments) for c in calls]),
+    )
+
+
+def delta(mark, messages):
+    n, prefix, answer, ids, signatures = mark
+    if len(messages) < n + 2 or digest(messages[:n]) != prefix:
+        return None
+    msg = messages[n]
+    if msg.get("role") != "assistant":
+        return None
+    if ids:
+        text = msg.get("content")
+        if text is None:
+            text = ""
+        if not isinstance(text, str) or digest(text) != answer:
+            return None
+        if tuple(c.get("id") for c in msg.get("tool_calls") or []) != ids:
+            return None
+        funcs = [c.get("function") or {} for c in msg["tool_calls"]]
+        if digest([(f.get("name"), f.get("arguments")) for f in funcs]) != signatures:
+            return None
+        if tuple(x.get("tool_call_id") for x in messages[n + 1 :]) != ids:
+            return None
+        if any(x.get("role") != "tool" for x in messages[n + 1 :]):
+            return None
+    else:
+        text = msg.get("content") or ""
+        if (
+            not isinstance(text, str)
+            or digest(text.strip()) != answer
+            or msg.get("tool_calls")
+        ):
+            return None
+        if len(messages) != n + 2 or messages[-1].get("role") != "user":
+            return None
+    return messages[n + 1 :]
+
+
+class Lease:
+    def __init__(self):
+        self.stack = ExitStack()
+        self.mark = None
+        self.turns = 0
+
+    def start(self, client, tools, timeout, model, effort, select):
+        self.h = self.stack.enter_context(Handoff(tools))
+        self.h.end()
+
+        self.session, call, self.rpc = self.stack.enter_context(
+            self.owner.connect(timeout, self.h.servers)
+        )
+        select(self.session, call, model, effort)
+
+    def close(self):
+        self.stack.close()
+
+
+lock = threading.Lock()
+idle = {}
+TTL = 120
+LIMIT = 3
+
+
+def expire(key, item, generation):
+    with lock:
+        if idle.get(key) is not item or item.turns != generation:
+            return
+        idle.pop(key)
+    item.close()
+
+
+def drain():
+    with lock:
+        items = list(idle.values())
+        idle.clear()
+    for item in items:
+        item.timer.cancel()
+        item.close()
+
+
+atexit.register(drain)
+
+
+@contextmanager
+def lease(key, messages):
+    with lock:
+        item = idle.pop(key, None)
+    tail = None
+    if item:
+        item.timer.cancel()
+        if (
+            time.monotonic() < item.until
+            and item.turns < 25
+            and item.owner.proc.poll() is None
+        ):
+            tail = delta(item.mark, messages)
+        if not tail:
+            item.close()
+            item = None
+    item = item or Lease()
+    item.mark = None
+    try:
+        yield item, tail
+    except BaseException:
+        item.close()
+        raise
+    if not key or not item.mark:
+        item.close()
+        return
+    item.turns += 1
+    item.until = time.monotonic() + TTL
+    item.timer = threading.Timer(TTL, expire, args=(key, item, item.turns))
+    item.timer.daemon = True
+    with lock:
+        old = idle.pop(key, None)
+        if len(idle) >= LIMIT:
+            old = idle.pop(next(iter(idle)))
+        idle[key] = item
+        item.timer.start()
+    if old:
+        old.timer.cancel()
+        old.close()

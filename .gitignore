@@ -1,0 +1,7 @@
+*
+!.gitignore
+!README.md
+!/*.py
+!/vibe_stock/
+!/vibe_stock/*.py
+!/vibe_stock/plugin.yaml
