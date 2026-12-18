@@ -16,13 +16,29 @@ not an API key. Keep the existing default provider unchanged.
 - Do not change billing settings, switch the default provider, enable PAYG, or
   add API-key fallback. If a step fails, stop and report the sanitized status.
 
-## 1. Source
+## Paths
 
-Clone the public repository into the persistent Hermes projects directory:
+On this QNAP container `/opt/data` is the persistent volume and `$HOME` can be
+a stale/non-Linux path; use these explicit paths (and verify `$HERMES_HOME`
+points to the intended chat profile, `/opt/data/profiles/sfw` for SFW):
 
 ```sh
-mkdir -p "$HOME/Hermes/projects"
-git clone --depth 1 https://github.com/Yoyonagi/Hermes-Vibe-Stock.git "$HOME/Hermes/projects/vibe-stock"
+SOURCE=/opt/data/projects/vibe-stock
+VIBE_VENV=/opt/data/tools/vibe-stock
+export HERMES_HOME=/opt/data/profiles/sfw
+```
+
+The installer automatically selects `/opt/data/tools/vibe-stock` on POSIX when
+`/opt/data` exists (or honour `HERMES_VIBE_VENV` if you choose another path).
+Never use `$HOME/Hermes/...` on this NAS.
+
+## 1. Source
+
+Clone the public repository into the persistent projects directory:
+
+```sh
+mkdir -p /opt/data/projects
+git clone --depth 1 https://github.com/Yoyonagi/Hermes-Vibe-Stock.git "$SOURCE"
 ```
 
 The release contains source/tests only: no `.venv`, profile, credentials, or
@@ -33,17 +49,17 @@ conversation logs. Never ask for a GitHub token or password.
 ```sh
 python3 --version          # 3.12 or newer
 uname -m                   # Linux x86_64 or aarch64 (official Vibe wheels)
-cd "$HOME/Hermes/projects/vibe-stock"
+cd "$SOURCE"
 python3 install.py --install
 ```
 
-This creates a dedicated Vibe venv at `$HOME/Hermes/tools/vibe-stock`
+This creates a dedicated Vibe venv at `$VIBE_VENV` (`/opt/data/tools/vibe-stock`)
 (`bin/vibe-acp`, `bin/vibe`, `bin/python` on POSIX), installs the pinned `mistral-vibe` wheel, writes the isolated profile
 policy, and copies the plugin into `$HERMES_HOME/plugins/vibe-stock`. It does
 not touch the default provider or sign in. pip can take several minutes; run it
 as a background shell job and wait for completion rather than assuming success.
-If `$HOME/Hermes/tools/vibe-stock` was overridden with `HERMES_VIBE_VENV`, use
-the same value for the provider and login helper.
+If `HERMES_VIBE_VENV` was used to choose another persistent path, keep that
+value in the gateway environment for the provider and use it for login.
 
 If `python3 install.py --check` fails, stop and report the sanitized message.
 On a non-x86_64/aarch64 CPU, check PyPI first; the pinned release has only
@@ -55,9 +71,7 @@ The helper uses Vibe's own OIDC device flow and official credential store. It
 prints only a short-lived URL and code, then waits; it never prints tokens.
 
 ```sh
-VIBE_HOME="$HOME/Hermes/tools/vibe-stock/profile" \
-  "$HOME/Hermes/tools/vibe-stock/bin/python" \
-  "$HOME/Hermes/projects/vibe-stock/vibe_login.py"
+VIBE_HOME="$VIBE_VENV/profile" "$VIBE_VENV/bin/python" "$SOURCE/vibe_login.py"
 ```
 
 Run this as a background shell process (not as an interactive TUI; no browser
@@ -65,15 +79,12 @@ runs on the NAS). Wait for lines beginning `OPEN_URL:` and `ENTER_CODE:`; send
 those two lines to the owner in chat with a note: open the URL and enter the
 code from any browser. Do not screen-share token files or logs. When the owner
 authorizes, wait for `SIGNED_IN: yes` (exit 0). The helper can also be run
-later from `$HOME/Hermes/tools/vibe-stock/vibe_login.py`; it defaults to that
-profile. If the attempt expires (`SIGNED_IN: no`), ask before starting another.
+later from `$VIBE_VENV/vibe_login.py`; it defaults to that profile. If the attempt expires (`SIGNED_IN: no`), ask before starting another.
 
 Verify the account and allowances using Vibe's read-only usage probe:
 
 ```sh
-cd "$HOME/Hermes/tools/vibe-stock"
-VIBE_HOME="$HOME/Hermes/tools/vibe-stock/profile" \
-  "$HOME/Hermes/projects/vibe-stock/usage.py"
+VIBE_HOME="$VIBE_VENV/profile" "$VIBE_VENV/bin/python" "$SOURCE/usage.py"
 ```
 
 Use the Vibe interpreter for `usage.py` (`bin/python`), not Hermes Python.
@@ -120,9 +131,9 @@ before. Reasoning appears in Hermes's reasoning panel/slot, not in the answer.
 ## Recovery
 
 - Re-login later: rerun the `vibe_login.py` command in step 3 and relay the new
-  code. Credentials and logs live only under `$HOME/Hermes/tools/vibe-stock`;
+  code. Credentials and logs live only under `$VIBE_VENV`;
   do not copy or print them.
 - If `bin/vibe-acp` or the version is wrong: `python3 install.py --check` from
   the source directory; `--repair-cli` reinstalls the pinned wheel.
 - Keep the repository source and the tools venv across container restarts;
-  transient `/tmp` or image layers are not persistent.
+  `/opt/data` is persistent. Transient `/tmp` or image layers are not.

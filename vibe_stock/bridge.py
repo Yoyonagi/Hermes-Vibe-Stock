@@ -23,9 +23,17 @@ from . import diagnostics, panel, resume, warm
 from .capabilities import model_capabilities, select_effort
 from .isolation import check_workspace, isolated_workspace
 
-VENV = Path(
-    os.environ.get("HERMES_VIBE_VENV") or Path.home() / "Hermes/tools/vibe-stock"
-).expanduser()
+
+def default_venv():
+    explicit = os.environ.get("HERMES_VIBE_VENV")
+    if explicit:
+        return Path(explicit).expanduser()
+    if os.name != "nt" and Path("/opt/data").is_dir():
+        return Path("/opt/data/tools/vibe-stock")
+    return Path.home() / "Hermes/tools/vibe-stock"
+
+
+VENV = default_venv()
 EXE = VENV / ("Scripts/vibe-acp.exe" if os.name == "nt" else "bin/vibe-acp")
 CLI = EXE.with_name("vibe.exe" if os.name == "nt" else "vibe")
 KEYS = {

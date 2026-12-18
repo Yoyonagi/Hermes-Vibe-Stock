@@ -59,9 +59,12 @@ is added. `usage.py` is a read-only probe (run it with the Vibe virtualenv
 Python, not Hermes Python):
 
 ```sh
-VIBE_HOME="$HOME/Hermes/tools/vibe-stock/profile" \
-  "$HOME/Hermes/tools/vibe-stock/bin/python" usage.py
+# POSIX/NAS (default persistent path when /opt/data exists)
+VIBE_HOME=/opt/data/tools/vibe-stock/profile /opt/data/tools/vibe-stock/bin/python usage.py
 ```
+
+On Windows use `%USERPROFILE%\Hermes\tools\vibe-stock\Scripts\python.exe usage.py`
+after setting `VIBE_HOME` as above.
 
 It prints plan, PAYG flags, budgets used/remaining and reset time. Tested
 sessions on 18 Dec 2026 charged only the Vibe pool; API stayed 0. This is an

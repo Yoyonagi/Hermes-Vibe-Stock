@@ -11,13 +11,20 @@ import sys
 from pathlib import Path
 
 
+def _default_root():
+    explicit = os.environ.get("HERMES_VIBE_VENV")
+    if explicit:
+        return Path(explicit).expanduser()
+    if os.name != "nt" and Path("/opt/data").is_dir():
+        return Path("/opt/data/tools/vibe-stock")
+    return Path.home() / "Hermes/tools/vibe-stock"
+
+
 def _prepare_environment(profile=None):
-    if not os.environ.get("VIBE_HOME"):
-        root = Path(
-            os.environ.get("HERMES_VIBE_VENV")
-            or Path.home() / "Hermes/tools/vibe-stock"
-        ).expanduser()
-        os.environ["VIBE_HOME"] = str(profile or root / "profile")
+    if profile is not None:
+        os.environ["VIBE_HOME"] = str(profile)
+    elif not os.environ.get("VIBE_HOME"):
+        os.environ["VIBE_HOME"] = str(_default_root() / "profile")
     # Device flow avoids a local browser callback; POSIX headless default too.
     os.environ["VIBE_CLI_OIDC_FLOW"] = "device"
     if os.name == "nt":

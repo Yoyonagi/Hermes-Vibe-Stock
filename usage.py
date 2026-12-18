@@ -2,7 +2,15 @@ import asyncio
 import os
 from pathlib import Path
 
-os.environ["VIBE_HOME"] = str(Path.home() / "Hermes/tools/vibe-stock/profile")
+if not os.environ.get("VIBE_HOME"):
+    explicit = os.environ.get("HERMES_VIBE_VENV")
+    if explicit:
+        root = Path(explicit).expanduser()
+    elif os.name != "nt" and Path("/opt/data").is_dir():
+        root = Path("/opt/data/tools/vibe-stock")
+    else:
+        root = Path.home() / "Hermes/tools/vibe-stock"
+    os.environ["VIBE_HOME"] = str(root / "profile")
 import json
 
 from vibe.core.config.default_orchestrator import build_default_orchestrator

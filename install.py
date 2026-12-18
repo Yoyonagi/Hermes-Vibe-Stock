@@ -31,9 +31,18 @@ def commands(venv, windows):
 
 HOME = hermes_home(Path.home(), os.environ, os.name == "nt")
 TARGET = HOME / "plugins/vibe-stock"
-VENV = Path(
-    os.environ.get("HERMES_VIBE_VENV") or Path.home() / "Hermes/tools/vibe-stock"
-).expanduser()
+
+
+def default_venv():
+    explicit = os.environ.get("HERMES_VIBE_VENV")
+    if explicit:
+        return Path(explicit).expanduser()
+    if os.name != "nt" and Path("/opt/data").is_dir():
+        return Path("/opt/data/tools/vibe-stock")
+    return Path.home() / "Hermes/tools/vibe-stock"
+
+
+VENV = default_venv()
 PY, ACP, CLI = commands(VENV, os.name == "nt")
 FILES = (
     "diagnostics.py",
@@ -47,6 +56,7 @@ FILES = (
     "__init__.py",
     "plugin.yaml",
 )
+
 
 def local_versions():
     if not PY.is_file():
