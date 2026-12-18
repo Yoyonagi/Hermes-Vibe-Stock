@@ -1,7 +1,14 @@
 *
 !.gitignore
 !README.md
+!CHANGELOG.md
+!CHAT_INSTALL.md
+!HANDOFF.md
+!/desktop/
+!/desktop/**
 !/*.py
 !/vibe_stock/
 !/vibe_stock/*.py
 !/vibe_stock/plugin.yaml
+__pycache__/
+*.pyc

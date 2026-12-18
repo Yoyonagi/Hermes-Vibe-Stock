@@ -19,10 +19,13 @@ from agent.acp_openai_bridge import (
     completion_to_stream_chunks,
 )
 
-from . import diagnostics, warm
+from . import diagnostics, panel, resume, warm
+from .capabilities import model_capabilities, select_effort
 from .isolation import check_workspace, isolated_workspace
 
-VENV = Path.home() / "Hermes/tools/vibe-stock"
+VENV = Path(
+    os.environ.get("HERMES_VIBE_VENV") or Path.home() / "Hermes/tools/vibe-stock"
+).expanduser()
 EXE = VENV / ("Scripts/vibe-acp.exe" if os.name == "nt" else "bin/vibe-acp")
 CLI = EXE.with_name("vibe.exe" if os.name == "nt" else "vibe")
 KEYS = {
@@ -146,18 +149,74 @@ def values(option):
     ]
 
 
-def explain(message):
-    s = str(message).lower()
+_backoff = {}
+_backoff_lock = threading.Lock()
+
+
+def ready(model):
+    import math
+
+    with _backoff_lock:
+        left = math.ceil(_backoff.get(model, 0) - time.monotonic())
+        if left > 0:
+            raise RuntimeError(
+                f"Vibe temporarily paused; retry in {left}s. No request sent."
+            )
+        _backoff.pop(model, None)
+
+
+def failure(model, error):
+    if not isinstance(error, dict):
+        error = {}
+    data = error.get("data")
+    if not isinstance(data, dict):
+        data = {}
+    raw = f"{error.get('code', '')} {data.get('status', '')} {error.get('message', '')}".lower()
     if any(
-        v in s
-        for v in ("missing api key", "401", "unauthorized", "authentication required")
+        v in raw
+        for v in (
+            "missing api key",
+            "401",
+            "unauthorized",
+            "authentication required",
+            "token expired",
+            "expired token",
+            "invalid_grant",
+        )
     ):
-        return f"Sign in with {CLI} --setup"
-    if any(v in s for v in ("quota", "allowance", "usage limit", "402")):
+        return f"Sign in with {CLI} --setup using VIBE_HOME={VENV / 'profile'}"
+    if any(v in raw for v in ("quota", "allowance", "usage limit", "402")):
         return "Check Vibe allowance and reset with hermes quota vibe. No direct API retry."
-    if "429" in s or "rate limit" in s:
-        return "Vibe rate limit; wait before retrying."
-    return str(message)[:400]
+    if "403" in raw or "forbidden" in raw:
+        return "Access denied. Check model eligibility and Vibe sign-in."
+    if "429" in raw or "rate limit" in raw:
+        reason, delay = "rate limit", 30
+    elif re.search(
+        r"\b(500|502|503|504)\b|service unavailable|bad gateway|temporarily unavailable",
+        raw,
+    ):
+        reason, delay = "service unavailable", 10
+    elif "context length" in raw or "context window" in raw:
+        return "Vibe context full. Compress the Hermes conversation before retrying."
+    else:
+        return "ACP request failed. Check the isolated Vibe logs; verify any partial actions before retrying."
+    hint = data.get("retry_after", data.get("retryAfter"))
+    if isinstance(hint, str) and hint.isascii() and hint.isdigit() and len(hint) <= 6:
+        hint = int(hint)
+    if type(hint) in (float, int) and 0 < hint <= 86400:
+        import math
+
+        delay = math.ceil(hint)
+    if model:
+        with _backoff_lock:
+            if len(_backoff) >= 128 and model not in _backoff:
+                _backoff.pop(next(iter(_backoff)))
+            _backoff[model] = max(_backoff.get(model, 0), time.monotonic() + delay)
+    return f"Vibe {reason}; retry in {delay}s. The plugin did not replay the prompt."
+
+
+def explain(message):
+    return failure(None, {"message": message})
 
 
 @contextmanager
@@ -325,19 +384,19 @@ class Client(ACPClient):
     label = "Vibe Stock"
 
     @contextmanager
-    def connect(self, timeout, servers=None):
+    def connect(self, timeout, servers=None, *, resume_id=None):
         profile = Path(child_env()["VIBE_HOME"])
         spare = take_spare()
         with spare[0] if spare else ExitStack() as stack:
             cwd, proc = spare[1] if spare else stack.enter_context(transport())
             check_workspace(profile, cwd)
             with self._connect_isolated(
-                timeout, servers, profile, cwd, proc
+                timeout, servers, profile, cwd, proc, resume_id=resume_id
             ) as connection:
                 yield connection
 
     @contextmanager
-    def _connect_isolated(self, timeout, servers, profile, cwd, proc):
+    def _connect_isolated(self, timeout, servers, profile, cwd, proc, resume_id=None):
         deadline = time.monotonic() + timeout
         with self._active_process_lock:
             self.proc = proc
@@ -363,7 +422,7 @@ class Client(ACPClient):
 
         def rpc(method, **params):
             nonlocal seq, deadline
-            if method in ("session/new", "session/prompt"):
+            if method in ("session/new", "session/resume", "session/prompt"):
                 check_workspace(profile, cwd)
             if method == "session/prompt":
                 deadline = time.monotonic() + getattr(self, "turn_timeout", timeout)
@@ -406,7 +465,9 @@ class Client(ACPClient):
                             "Vibe "
                             + method
                             + ": "
-                            + explain(packet["error"]["message"])
+                            + failure(
+                                getattr(self, "request_model", None), packet["error"]
+                            )
                         )
                     return packet["result"]
 
@@ -421,13 +482,13 @@ class Client(ACPClient):
         try:
             if self.cancelled.is_set():
                 raise RuntimeError("Cancelled")
-            call(
+            initialized = call(
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities={"session": {"compaction": {}}},
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.4.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.5.0"},
             )
-            session = call("session/new", cwd=str(cwd), mcpServers=servers or [])
+            session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(
                 method="session/cancel", params={"sessionId": session["sessionId"]}
             )
@@ -460,62 +521,79 @@ class Client(ACPClient):
         stream_tool_text=False,
         control=None,
     ):
+        ready(model)
         sid = warm.session_id()
-        key = (
-            warm.digest([sid, self._acp_cwd, model, effort, tools, choice])
-            if sid
-            else None
+        key, store = resume.scope(
+            sid,
+            child_env()["VIBE_HOME"],
+            self._acp_cwd,
+            model,
+            effort,
+            tools,
+            choice,
         )
-        with warm.lease(key, messages, sid=sid) as (item, tail):
-            prompt = blocks(tail or messages, tools, choice)
-            check_images(model, prompt)
-            if not tail:
-                item.owner = type(self)(acp_cwd=self._acp_cwd)
-            with self.bound(item.owner), (control or ManagedStream()).bind(item.owner):
+        try:
+            with warm.lease(key, messages, sid=sid, store=store) as (item, tail):
                 if not tail:
-                    item.start(self, tools, timeout, model, effort, select)
-                item.owner.turn_timeout = timeout
-                logging.getLogger(__name__).info(
-                    "Vibe ACP reuse=%s bound=%s messages=%d/%d effort=%s",
-                    bool(tail),
-                    bool(sid),
-                    len(tail or messages),
-                    len(messages),
-                    effort,
-                )
-                h = item.h
-                h.begin()
-                parts = []
-                it = item.rpc(
-                    "session/prompt", sessionId=item.session["sessionId"], prompt=prompt
-                )
-                while True:
-                    try:
-                        event = next(it)
-                    except StopIteration as end:
-                        result = end.value
-                        item.metrics.usage(result.get("usage"))
-                        break
-                    item.metrics.event(event)
-                    # Hide the MCP queue acknowledgement, never Vibe's separate thought channel.
-                    if (
-                        not h.calls
-                        or event.get("sessionUpdate") == "agent_thought_chunk"
-                    ):
-                        if event.get("sessionUpdate") == "agent_message_chunk":
-                            parts.append((event.get("content") or {}).get("text", ""))
-                        yield event
-                calls = h.end()
-                stop = result.get("stopReason")
-                if stop not in ("end_turn", "max_tokens"):
-                    raise RuntimeError("Vibe stopped: " + str(stop))
-                if stop == "end_turn" and (parts or calls):
-                    visible = "".join(parts) if not calls or stream_tool_text else ""
-                    item.mark = warm.checkpoint(messages, visible, calls)
-        if sid:
-            logging.getLogger(__name__).info(
-                "Vibe ACP session totals %s", diagnostics.snapshot(sid)
-            )
+                    item.owner = type(self)(acp_cwd=self._acp_cwd)
+                item.owner.request_model = model
+                with (
+                    self.bound(item.owner),
+                    (control or ManagedStream()).bind(item.owner),
+                ):
+                    if not tail:
+                        tail = item.start(self, tools, timeout, model, effort, select)
+                    prompt = blocks(tail or messages, tools, choice)
+                    check_images(model, prompt)
+                    item.owner.turn_timeout = timeout
+                    logging.getLogger(__name__).info(
+                        "Vibe ACP reuse=%s bound=%s messages=%d/%d effort=%s",
+                        bool(tail),
+                        bool(sid),
+                        len(tail or messages),
+                        len(messages),
+                        effort,
+                    )
+                    h = item.h
+                    h.begin()
+                    parts = []
+                    it = item.rpc(
+                        "session/prompt",
+                        sessionId=item.session["sessionId"],
+                        prompt=prompt,
+                    )
+                    while True:
+                        try:
+                            event = next(it)
+                        except StopIteration as end:
+                            result = end.value
+                            item.metrics.usage(result.get("usage"))
+                            break
+                        item.metrics.event(event)
+                        # Hide the MCP queue acknowledgement, never Vibe's separate thought channel.
+                        if (
+                            not h.calls
+                            or event.get("sessionUpdate") == "agent_thought_chunk"
+                        ):
+                            if event.get("sessionUpdate") == "agent_message_chunk":
+                                parts.append(
+                                    (event.get("content") or {}).get("text", "")
+                                )
+                            yield event
+                    calls = h.end()
+                    stop = result.get("stopReason")
+                    if stop not in ("end_turn", "max_tokens"):
+                        raise RuntimeError("Vibe stopped: " + str(stop))
+                    if stop == "end_turn" and (parts or calls):
+                        visible = (
+                            "".join(parts) if not calls or stream_tool_text else ""
+                        )
+                        item.mark = warm.checkpoint(messages, visible, calls)
+        finally:
+            if sid:
+                snapshot = diagnostics.snapshot(sid)
+                logging.getLogger(__name__).info("Vibe ACP session totals %s", snapshot)
+                panel.publish(snapshot)
         yield {"sessionUpdate": "done", "result": result, "handoff": calls}
 
     def _create_chat_completion(
@@ -601,21 +679,19 @@ def select(session, call, model, effort):
     set_value("mode", "ask")
     set_value("model", model)
     levels = values(opts.get("thinking", {}))
-    if effort and levels:
-        target = {"xhigh": "max", "minimal": "low", "ultra": "max"}.get(effort, effort)
-        if target not in levels and target in ("max", "medium"):
-            target = "high"
-        if target in levels:
-            set_value("thinking", target)
+    target = select_effort(effort, levels)
+    if target is not None:
+        set_value("thinking", target)
     if opts["mode"]["currentValue"] != "ask" or opts["model"]["currentValue"] != model:
         raise RuntimeError("Vibe changed mode or model")
 
 
 def check_images(model, prompt):
-    if model == "zai-glm-5-3" and any(x["type"] == "image" for x in prompt):
-        raise ValueError(
-            "GLM 5.3 lacks vision; choose GLM 5.3 Flash or a vision-capable Vibe model"
-        )
+    if (
+        any(x["type"] == "image" for x in prompt)
+        and model_capabilities(model).vision is False
+    ):
+        raise ValueError(f"{model} lacks vision; choose a vision-capable Vibe model")
 
 
 def convert(events, model, allowed, stream, required=False):

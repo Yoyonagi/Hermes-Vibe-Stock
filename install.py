@@ -31,18 +31,22 @@ def commands(venv, windows):
 
 HOME = hermes_home(Path.home(), os.environ, os.name == "nt")
 TARGET = HOME / "plugins/vibe-stock"
-VENV = Path.home() / "Hermes/tools/vibe-stock"
+VENV = Path(
+    os.environ.get("HERMES_VIBE_VENV") or Path.home() / "Hermes/tools/vibe-stock"
+).expanduser()
 PY, ACP, CLI = commands(VENV, os.name == "nt")
 FILES = (
     "diagnostics.py",
     "isolation.py",
+    "capabilities.py",
+    "resume.py",
+    "panel.py",
     "bridge.py",
     "warm.py",
     "handoff.py",
     "__init__.py",
     "plugin.yaml",
 )
-
 
 def local_versions():
     if not PY.is_file():
@@ -177,9 +181,10 @@ def main(argv=None):
         import tomllib
 
         settings = tomllib.loads(cfg.read_text(encoding="utf8"))
-        if settings.get("enabled_tools") != ["hermes_*", "mcp_hermes_*"] or settings.get(
-            "mcp_servers"
-        ):
+        if settings.get("enabled_tools") != [
+            "hermes_*",
+            "mcp_hermes_*",
+        ] or settings.get("mcp_servers"):
             raise SystemExit(
                 "Existing isolated Vibe settings differ. "
                 f"Review enabled_tools and mcp_servers in {cfg}"
@@ -187,6 +192,7 @@ def main(argv=None):
         TARGET.mkdir(parents=True)
         for name in FILES:
             shutil.copy2(SRC / name, TARGET / name)
+        shutil.copy2(ROOT / "vibe_login.py", VENV / "vibe_login.py")
         print(
             "Set VIBE_HOME to",
             VENV / "profile",

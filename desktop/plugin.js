@@ -1,0 +1,102 @@
+import { atom, host, PANES_AREA, STATUSBAR_AREAS, useQuery, useValue } from "@hermes/plugin-sdk";
+import { jsx } from "react/jsx-runtime";
+
+const threshold = atom(20);
+const valid = n => Number.isInteger(n) && n >= -1 && n <= 100;
+const warning = {color: "var(--ui-warning, #ce8724)", fontWeight: 600};
+
+async function read(owner, limit) {
+  const args = profile => ({argv: ["--profile", profile, "vibe-panel", "--threshold", String(limit)]});
+  let result;
+  if (!owner) throw Error("No profile");
+  if (owner.connectionId) {
+    const routes = (await host.profileRoutes()).filter(r =>
+      r.connectionId === owner.connectionId && r.profile === owner.profile);
+    if (routes.length !== 1 || !routes[0].targetProfile) throw Error("Profile unavailable");
+    result = await host.requestProfile(routes[0], "cli.exec", args(routes[0].targetProfile), 15000);
+  } else {
+    result = await host.request("cli.exec", args(owner.profile || host.state.profile.get() || "default"));
+  }
+  if (result?.blocked || result?.code !== 0) throw Error("Companion unavailable");
+  // cli.exec merges stdout and stderr. Never render its raw diagnostics.
+  for (const line of result.output.split(/\r?\n/)) {
+    try {
+      const value = JSON.parse(line);
+      if (value?.schema === "vibe-panel/1" && value.allowance && value.counts) return value;
+    } catch { /* not the report */ }
+  }
+  throw Error("Missing report");
+}
+
+function useReport() {
+  const owner = useValue(host.state.focusedSessionOwner);
+  const limit = useValue(threshold);
+  const profile = useValue(host.state.profile);
+  const scope = owner && {connectionId: owner.connectionId, profile: owner.profile || (!owner.connectionId && profile)};
+  const query = useQuery({
+    queryKey: ["vibe-panel", scope?.connectionId, scope?.profile, limit],
+    queryFn: () => read(scope, limit), enabled: !!scope, retry: false,
+    refetchInterval: 60000, staleTime: 30000,
+  });
+  const report = scope && !query.isError && !query.isPlaceholderData ? query.data : null;
+  const a = report?.allowance;
+  const elapsed = Math.max(0, (Date.now() - (query.dataUpdatedAt || Date.now())) / 1000);
+  const fresh = a?.state === "fresh" && a.age >= 0 && a.age + elapsed <= 900 &&
+    Number.isFinite(a.remaining) && a.remaining >= 0 && a.remaining <= 100;
+  return {query, report, limit, fresh, low: fresh && a.low === true && a.remaining <= limit};
+}
+
+function Chip() {
+  const {report, low} = useReport();
+  return low ? jsx("span", {style:warning, title:"Cached Vibe allowance · advisory only",
+    children:`Vibe low: ${report.allowance.remaining.toFixed(2)}% left`}) : null;
+}
+
+const fields = [
+  ["Turns", "turns"], ["Errors", "errors"], ["Warm hits", "warm_hits"],
+  ["Hermes compactions", "hermes_compactions"], ["ACP compactions", "acp_compactions"],
+  ["Usage reports", "usage_reports"], ["Reported tokens", "total_tokens"],
+  ["Input", "input_tokens"], ["Output", "output_tokens"], ["Thought", "thought_tokens"],
+  ["Cache read", "cached_read_tokens"], ["Cache write", "cached_write_tokens"],
+];
+function Pane({storage}) {
+  const {query, report, limit, fresh, low} = useReport();
+  const a = report?.allowance;
+  const c = report?.counts || {};
+  const count = key => Number.isSafeInteger(c[key]) && c[key] >= 0 ? c[key] : null;
+  const avg = (ms, n) => count(n) && count(ms) != null ? `${Math.round(c[ms]/c[n])} ms` : "—";
+  const row = (label, value) => jsx("div", {
+    style:{display:"flex",justifyContent:"space-between",gap:12,paddingBlock:3},
+    children:[label, jsx("strong", {children:value ?? "—"}, "value")],
+  },label);
+  const status = !report ? (query.isFetching ? "Reading local cache…" : "No profile or companion unavailable")
+    : fresh ? `${low ? "Low · " : ""}${a.remaining.toFixed(2)}% left · cached ${a.age}s ago`
+    : a.state === "unavailable" ? "Allowance unavailable" : "Stale cache · warnings paused";
+  return jsx("section", {style:{height:"100%",overflow:"auto",padding:14,fontSize:13,fontVariantNumeric:"tabular-nums"},children:[
+    jsx("strong", {children:"Vibe allowance"},"head"),
+    jsx("p", {style:low ? warning : {}, children:status},"status"),
+    jsx("label", {children:["Warn at or below ",jsx("select", {
+      value:limit, onChange:e=>{
+        const n = Number(e.target.value);
+        if (valid(n)) { threshold.set(n); storage.set("threshold", n); }
+      }, children:Array.from({length:102}, (_, i)=>jsx("option", {value:i-1,children:i ? `${i-1}%` : "Off"},i)),
+    },"threshold")]},"label"),
+    jsx("p", {children:jsx("button", {disabled:query.isFetching, onClick:()=>query.refetch(), children:"Reread local files"})},"reload"),
+    jsx("strong", {children:"Latest Vibe session · this profile"},"session"),
+    jsx("p", {children:count("turns") ? (Number.isSafeInteger(report.updated) ? new Date(report.updated*1000).toLocaleString() : "Time unavailable") : "No completed turns recorded"},"stamp"),
+    ...fields.map(([label,key])=>row(label,key.endsWith("tokens") && !count("usage_reports") ? null : count(key))),
+    row("Mean turn",avg("latency_ms","turns")),row("Mean first chunk",avg("first_chunk_ms","first_chunks")),
+    jsx("p", {children:"Session totals, not billing. No provider refresh or spending controls."},"note"),
+  ]});
+}
+
+export default {
+  id:"vibe-panel", name:"Vibe diagnostics", defaultEnabled:true,
+  register(ctx) {
+    const saved = ctx.storage.get("threshold");
+    threshold.set(valid(saved) ? saved : 20);
+    ctx.register({id:"pane", area:PANES_AREA, title:"Vibe diagnostics",
+      data:{placement:"right",width:"310px"}, render:()=>jsx(Pane,{storage:ctx.storage})});
+    ctx.register({id:"warning", area:STATUSBAR_AREAS.right, order:126, render:()=>jsx(Chip,{})});
+  },
+};

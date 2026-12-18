@@ -32,6 +32,19 @@ def summary_marker(messages):
             msg.get("role") in ("system", "user", "assistant", "developer")
             and isinstance(content, str)
             and content.startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:"))
+            or (
+                msg.get("role") in ("system", "user", "assistant", "developer")
+                and isinstance(content, list)
+                and any(
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                    and part["text"].startswith(
+                        ("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")
+                    )
+                    for part in content
+                )
+            )
         ):
             return digest(msg)
     return None
@@ -42,7 +55,7 @@ def checkpoint(messages, text, calls):
         len(messages),
         digest(messages),
         digest(text if calls else text.strip()),
-        tuple(c.id for c in calls),
+        digest([c.id for c in calls]) if calls else None,
         digest([(c.function.name, c.function.arguments) for c in calls]),
     )
 
@@ -60,12 +73,12 @@ def delta(mark, messages):
             text = ""
         if not isinstance(text, str) or digest(text) != answer:
             return None
-        if tuple(c.get("id") for c in msg.get("tool_calls") or []) != ids:
+        if digest([c.get("id") for c in msg.get("tool_calls") or []]) != ids:
             return None
         funcs = [c.get("function") or {} for c in msg["tool_calls"]]
         if digest([(f.get("name"), f.get("arguments")) for f in funcs]) != signatures:
             return None
-        if tuple(x.get("tool_call_id") for x in messages[n + 1 :]) != ids:
+        if digest([x.get("tool_call_id") for x in messages[n + 1 :]]) != ids:
             return None
         if any(x.get("role") != "tool" for x in messages[n + 1 :]):
             return None
@@ -89,18 +102,50 @@ class Lease:
         self.stack = ExitStack()
         self.mark = None
         self.turns = 0
+        self.store = None
+        self.claim = None
 
     def start(self, client, tools, timeout, model, effort, select):
+        claim, self.claim = self.claim, None
+        if claim:
+            acp, tail, turns = claim
+            try:
+                self._open(tools, timeout, model, effort, select, resume_id=acp)
+            except Exception:
+                # Only setup is retriable. Tear down child and MCP before
+                # starting fresh; never retry a prompt, even on timeout.
+                self.close()
+                if self.owner.cancelled.is_set():
+                    raise
+            else:
+                self.turns = turns
+                return tail
+        self._open(tools, timeout, model, effort, select)
+        return None
+
+    def _open(self, tools, timeout, model, effort, select, **kwargs):
         self.h = self.stack.enter_context(Handoff(tools))
         self.h.end()
 
         self.session, call, self.rpc = self.stack.enter_context(
-            self.owner.connect(timeout, self.h.servers)
+            self.owner.connect(timeout, self.h.servers, **kwargs)
         )
         select(self.session, call, model, effort)
 
     def close(self):
         self.stack.close()
+
+    def retire(self):
+        # Publish only after a completed idle child's clean shutdown.
+        store, self.store = self.store, None
+        healthy = store and self.owner.proc.poll() is None
+        self.close()
+        if (
+            healthy
+            and self.owner.proc.poll() == 0
+            and not self.owner.cancelled.is_set()
+        ):
+            store.save(self.session["sessionId"], self.mark, self.turns)
 
 
 lock = threading.Lock()
@@ -114,7 +159,7 @@ def expire(key, item, generation):
         if idle.get(key) is not item or item.turns != generation:
             return
         idle.pop(key)
-    item.close()
+    item.retire()
 
 
 def drain():
@@ -123,14 +168,14 @@ def drain():
         idle.clear()
     for item in items:
         item.timer.cancel()
-        item.close()
+        item.retire()
 
 
 atexit.register(drain)
 
 
 @contextmanager
-def lease(key, messages, *, sid=None):
+def lease(key, messages, *, sid=None, store=None):
     metrics = Turn(sid)
     with lock:
         item = idle.pop(key, None)
@@ -149,7 +194,12 @@ def lease(key, messages, *, sid=None):
     if not item:
         item = Lease()
         metrics.summary = summary_marker(messages)
+        if store and key:
+            item.claim = store.claim(messages)
     item.mark = None
+    item.store = (
+        store if store and store.key == key and summary_marker(messages) is None else None
+    )
     item.metrics = metrics
     metrics.counts["warm_hits"] = int(bool(tail))
     try:
@@ -179,4 +229,4 @@ def lease(key, messages, *, sid=None):
         item.timer.start()
     if old:
         old.timer.cancel()
-        old.close()
+        old.retire()

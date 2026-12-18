@@ -5,6 +5,7 @@ from providers import register_provider
 from providers.base import ProviderProfile
 
 from .bridge import EXE, Client
+from .capabilities import model_capabilities, select_effort
 
 _lock = threading.Lock()
 _cache = (0, [])
@@ -26,25 +27,18 @@ def catalog(force_refresh=False):
 
 class Stock(ProviderProfile):
     def supported_reasoning_efforts(self, model):
-        if model == "mistral-large-4-0":
-            return ("low", "medium", "high")
-        if model == "deepseek-v4-1-flash-1017":
-            return ("none", "low", "high", "max")
-        if model in self.static_models:
-            return ("low", "high", "max")
-        return None
+        return model_capabilities(model).reasoning
+
+    def model_supports_vision(self, model):
+        return model_capabilities(model).vision
 
     def build_api_kwargs_extras(self, *, model=None, reasoning_config=None, **context):
         from agent.reasoning_effort import requested_effort
 
-        target = requested_effort(reasoning_config)
-        levels = self.supported_reasoning_efforts(model) or ()
-        if not target:
-            return {}, {}
-        target = {"minimal": "low", "ultra": "max", "xhigh": "max"}.get(target, target)
-        if target not in levels and target in ("max", "medium"):
-            target = "high"
-        return ({}, {"reasoning_effort": target}) if target in levels else ({}, {})
+        target = select_effort(
+            requested_effort(reasoning_config), self.supported_reasoning_efforts(model)
+        )
+        return ({}, {"reasoning_effort": target}) if target else ({}, {})
 
     def create_client(self, **kwargs):
         import os
@@ -63,9 +57,7 @@ class Stock(ProviderProfile):
         return catalog()
 
     def get_model_context_length(self, model):
-        if model in ("mistral-medium-latest", "zai-glm-5-3-flash-vibe-free"):
-            return 262144
-        return 1048576 if model in self.static_models else None
+        return model_capabilities(model).context
 
     def invalidate_catalog_cache(self):
         global _cache

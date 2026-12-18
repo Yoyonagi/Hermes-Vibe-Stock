@@ -1,0 +1,171 @@
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import tempfile
+import unittest
+from datetime import UTC
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).parent
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, ROOT / file)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Panel(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.panel = load("panel", "vibe_stock/panel.py")
+        self.path = self.home / "quota_cache.json"
+        self.window = {"label": "Vibe", "used_percent": 80}
+        self.provider = {
+            "windows": [{"label": "API", "used_percent": 100}, self.window]
+        }
+        self.data = {
+            "fetched_at": "2026-01-01T00:00:00Z",
+            "providers": {"vibe": self.provider},
+        }
+
+    def read(self, age=0, threshold=20):
+        self.path.write_text(json.dumps(self.data))
+        return self.panel.allowance(
+            self.home, now=1767225600 + age, threshold=threshold
+        )
+
+    def test_only_vibe_and_inclusive_threshold(self):
+        self.assertTrue(self.read()["low"])
+        self.assertFalse(self.read(threshold=19)["low"])
+        self.window["used_percent"] = 100
+        self.assertFalse(self.read(threshold=None)["low"])
+        self.assertTrue(self.read(threshold=0)["low"])
+        self.assertEqual(self.read()["remaining"], 0)
+
+    def test_expiry(self):
+        self.assertTrue(self.read(899)["low"])
+        self.assertEqual(self.read(901)["state"], "stale")
+        self.assertFalse(self.read(901)["low"])
+        self.assertFalse(self.read(-10)["low"])
+        self.window["reset_at"] = "2026-01-01T00:01:00+00:00"
+        self.assertFalse(self.read(61)["low"])
+        self.data["fetched_at"] = "not a date"
+        self.assertFalse(self.read()["low"])
+
+    def test_bad_cache(self):
+        for raw in (None, b"{", b"[]", b"null"):
+            if raw:
+                self.path.write_bytes(raw)
+            self.assertEqual(self.panel.allowance(self.home)["state"], "unavailable")
+        for bad in (-1, 101, True, None, "99", float("nan")):
+            self.window["used_percent"] = bad
+            self.assertIsNone(self.read()["remaining"])
+        self.window["used_percent"] = 99
+        self.provider["unavailable_reason"] = "secret"
+        self.assertNotIn("secret", str(self.read()))
+        self.assertFalse(self.read()["low"])
+        self.provider.pop("unavailable_reason")
+        self.window["label"] = "API"
+        self.assertIsNone(self.read()["remaining"])
+
+    def test_latest_session_export(self):
+        diag = load("diagnostics", "vibe_stock/diagnostics.py")
+        turn = diag.Turn("SECRET")
+        turn.usage({"totalTokens": 12})
+        turn.finish(False)
+        counts = diag.snapshot("SECRET")
+        counts.update(prompt="SECRET", sid=123, input_tokens=True, errors=-1)
+        self.assertTrue(self.panel.publish(counts, self.home))
+        self.assertNotIn("SECRET", self.panel_file().read_text())
+        before = self.panel_file().read_bytes()
+        report = self.panel.report(self.home)
+        self.assertEqual(self.panel_file().read_bytes(), before)
+        self.assertEqual(report["counts"]["turns"], 1)
+        self.assertEqual(report["counts"]["total_tokens"], 12)
+        for field in ("sid", "input_tokens", "errors", "prompt"):
+            self.assertNotIn(field, report["counts"])
+        self.panel_file().write_text('{"counts":{"private":123,"turns":"SECRET"}}')
+        self.assertEqual(self.panel.report(self.home)["counts"], {})
+        with patch("os.replace", side_effect=PermissionError):
+            self.assertFalse(self.panel.publish(counts, self.home))
+        self.assertEqual(list(self.home.iterdir()), [self.panel_file()])
+
+    def panel_file(self):
+        return self.home / "vibe-stock-panel.json"
+
+    def test_cli(self):
+        import sys
+        from types import SimpleNamespace
+
+        companion = load("vibe_panel", "desktop/__init__.py")
+        command = {}
+        companion.register(SimpleNamespace(register_cli_command=command.update))
+        parser = argparse.ArgumentParser()
+        command["setup_fn"](parser)
+        self.read()
+        output = io.StringIO()
+        with (
+            patch.dict(sys.modules, {"vibe_panel.panel": self.panel}),
+            patch.object(self.panel, "_home", return_value=self.home),
+            patch("time.time", return_value=1767225600),
+            contextlib.redirect_stdout(output),
+        ):
+            command["handler_fn"](parser.parse_args(["--threshold", "19"]))
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["schema"], "vibe-panel/1")
+        self.assertFalse(result["allowance"]["low"])
+        self.assertEqual(result["allowance"]["remaining"], 20)
+
+    def test_real_installed_commands_in_subprocess(self):
+        import os
+        import shutil
+        import subprocess
+        import sys
+
+        target = self.home / "plugins/vibe_panel"
+        target.mkdir(parents=True)
+        (self.home / "plugins/__init__.py").write_text("")
+        for name in ("__init__.py", "plugin.yaml"):
+            shutil.copy2(ROOT / "desktop" / name, target / name)
+        shutil.copy2(ROOT / "vibe_stock/panel.py", target / "panel.py")
+        from datetime import datetime
+
+        self.data["fetched_at"] = datetime.now(UTC).isoformat()
+        self.path.write_text(json.dumps(self.data))
+        probe = (
+            "import argparse, os, sys; sys.path.insert(0, os.environ['PYTHONPATH']); import plugins;"
+            "from plugins.vibe_panel import setup, show; p = argparse.ArgumentParser();"
+            "setup(p); show(p.parse_args([]))"
+        )
+        env = {
+            **os.environ,
+            "HERMES_HOME": str(self.home),
+            "PYTHONPATH": str(self.home),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+        def execute():
+            return subprocess.run(
+                [sys.executable, "-I", "-B", "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        result = execute()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value = json.loads(result.stdout)
+        self.assertTrue(value["allowance"]["low"])
+        self.assertEqual(value["counts"], {})
+        self.assertTrue(self.panel.publish({"turns": 2, "sid": "PRIVATE"}, self.home))
+        result = execute()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["counts"], {"turns": 2})

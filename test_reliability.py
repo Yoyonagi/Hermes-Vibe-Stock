@@ -127,6 +127,7 @@ class Reliability(TestCase):
             item = Mock(session={"sessionId": "s"}, rpc=rpc)
             item.h.calls = []
             item.h.end.return_value = [call]
+            item.start.return_value = None
             with patch.object(warm, "lease", return_value=nullcontext((item, None))):
                 result = bridge.Client()._create_chat_completion(
                     model="m",

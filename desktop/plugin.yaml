@@ -1,0 +1,6 @@
+name: vibe-panel
+kind: standalone
+version: 1.0.0
+description: Read-only local Vibe diagnostics for Hermes Desktop
+author: Yona (local)
+provides_tools: []

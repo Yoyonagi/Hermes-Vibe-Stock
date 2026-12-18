@@ -1,41 +1,167 @@
-# Mistral Vibe (Stock ACP) — Windows / Hermes 1.0.6
+# Hermes Vibe Stock
 
-Select the provider in a new Hermes chat, or `hermes chat --provider vibe-stock -m mistral-5-0-nano -q "Hello"`. Uses the official unmodified mistral-vibe 3.2.4 in `%USERPROFILE%\Hermes\tools\vibe-stock\Scripts`. Sign in from a new PowerShell window using the provider profile:
+Official, unmodified **Mistral Vibe 3.2.4** wired into Hermes as a model provider
+over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while using
+the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
+committed.
+
+Tested with Hermes 1.0.6 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+[`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
+implemented and offline-tested; the chat-only NAS runbook is
+[`CHAT_INSTALL.md`](CHAT_INSTALL.md) and has not been executed on this NAS yet.
+
+## Use
+
+Open a **new** Hermes chat → model picker → **Mistral Vibe (Stock ACP)** →
+`mistral-5-0-flash` or `mistral-5-0-nano`. Or from a terminal:
+
+```sh
+hermes chat --provider vibe-stock -m mistral-5-0-nano -q "Hello"
+```
+
+Visible reasoning is delivered to Hermes's reasoning field and callback (not
+mixed into the answer). Default provider remains unchanged. Models exposed by
+Vibe at session creation are authoritative; unknown/new models use safe
+fallbacks. Context length, reasoning levels and vision follow Vibe's catalog
+capabilities, with explicit checks before image turns and effort selection.
+
+## Windows install
+
+Requires Python 3.12+ and Hermes 1.0.6. An existing Hermes/Vibe profile is not
+changed.
+
+```powershell
+python .\install.py --install
+```
+
+The installer creates `%USERPROFILE%\Hermes\tools\vibe-stock`, installs the
+pinned official `mistral-vibe==3.2.4` wheel there, isolates its profile at
+`.\profile`, installs the provider into `%LOCALAPPDATA%\hermes\plugins\vibe-stock`,
+and copies `vibe_login.py`. It refuses to overwrite an existing plugin. Sign in
+from a fresh PowerShell window with the provider profile:
 
 ```powershell
 $env:VIBE_HOME = "$HOME\Hermes\tools\vibe-stock\profile"
 & "$HOME\Hermes\tools\vibe-stock\Scripts\vibe.exe" --setup
 ```
 
-Close that window afterwards to avoid changing the standalone CLI environment. No inference API key is required. Vibe settings and logs live in the adjacent `profile` directory, separate from the standalone CLI. On this machine, Windows sign-in is shared. Never share that profile.
+Close that window afterwards. Never share or copy the profile.
+
+For chat-only/NAS installs, see [`CHAT_INSTALL.md`](CHAT_INSTALL.md). The helper
+`vibe_login.py` uses Vibe's official device-code flow, prints only a short-lived
+URL/code for the owner, stores credentials through Vibe, and never prints
+tokens. On Windows sign-in is shared; on Linux the profile isolates it.
 
 ## Billing
-From an empty directory created under this project, run `%USERPROFILE%\Hermes\tools\vibe-stock\Scripts\python.exe ..\usage.py` before and after a test. It uses Vibe's credential provider for read-only subscription and budget checks; no credentials printed. Check both PAYG flags. The plugin does not change or enforce billing settings. Stock sessions tested on Dec 18 charged Vibe, not API. Future classification is Mistral's decision. No direct API inference fallback in this provider; Hermes global fallback settings are independent.
 
-## Operation (0.4.0)
+Restricted to the paid Vibe subscription. No direct HTTP/API inference fallback
+is added. `usage.py` is a read-only probe (run it with the Vibe virtualenv
+Python, not Hermes Python):
 
-Bound Hermes sessions reuse a private ACP process only for an exact matching history, current user or matching tool result, workspace, model, tools and effort. Concurrent calls cannot borrow a busy session. Three idle slots, 120 seconds idle lifetime, maximum 25 completions per lease. Closing a chat does not immediately evict idle leases. Unbound requests and edited history start cold. Normal cold starts replay Hermes context, including embedded images. Vibe uses its own prompt, logs and workspace privileges: trusted workspaces only. Ask mode requests are routed to Hermes with allow-once or cancel. Native Vibe actions are not sandboxed by Hermes. Model visibility follows session/new, not the larger bootstrap cache. Picker discovery is cached for five minutes. GLM 5.3 is text-only.
+```sh
+VIBE_HOME="$HOME/Hermes/tools/vibe-stock/profile" \
+  "$HOME/Hermes/tools/vibe-stock/bin/python" usage.py
+```
 
-An authenticated loopback MCP endpoint lives with each lease. It queues requests only during a turn. Hermes dispatches them through its regular approval and execution pipeline. Up to four distinct read-only lookups may be batched. Other requests run alone. This is not arbitrary nested tool execution. Never use an ACP transcript as the source of a tool command.
+It prints plan, PAYG flags, budgets used/remaining and reset time. Tested
+sessions on 18 Dec 2026 charged only the Vibe pool; API stayed 0. This is an
+observed routing result, not a guarantee of future billing classification.
+Check both PAYG flags and never enable API key fallback for this plugin.
 
-## Install on Windows
+## Operation (0.5.0)
 
-Use Python 3.14 and Hermes 1.0.6. `python install.py --install` creates the dedicated venv and installs into HERMES_HOME or the default LocalAppData profile; refuses to overwrite a plugin. Follow the sign-in instructions it prints. `python install.py --check` verifies package version, dependencies and installed files. `--repair-cli` reinstalls the pinned requirement into the dedicated environment. Never distribute the venv or profile. The separate Quotas panel extension is local, not bundled. `hermes quota vibe` shows cached balances.
+- Bounded ACP sessions: up to 3 idle processes, 120 s idle TTL, 25 turns per
+  lease. An exact transcript/workspace/model/tool/effort match reuses an idle
+  session; dead, edited, compacted or mismatched history starts fresh. Normal
+  cold starts replay Hermes history, including images.
+- Optional cross-process resume (`HERMES_VIBE_STOCK_RESUME=1`): stores only
+  hashed scope/transcript metadata and the opaque stock ACP session ID in the
+  private Hermes home, with one-shot claims and 24 h/64-row/25-turn limits.
+  Any setup or validation failure falls back to a fresh session before the
+  prompt. A prompt is never retried. Verified live: a completed session was
+  resumed in a new process and answered with its earlier turn's code while
+  sending only the new user message. Process startup still costs time.
+- Native Vibe tool configuration uses a dedicated fresh empty ACP directory
+  and strict `enabled_tools = ["hermes_*", "mcp_hermes_*"]`. Project overrides
+  in the user's workspace cannot widen it. This is configuration isolation,
+  not an OS sandbox. Trusted workspaces are still required.
+- Hermes tools are requested through a per-lease loopback MCP handoff and run
+  by Hermes with its normal approval flow. Up to four independent read-only
+  calls can batch; other actions run alone. Unoffered, duplicate or
+  incompatible requests are rejected. Vibe's permission prompts map to
+  allow-once/cancel.
+- `agent_thought_chunk` is forwarded to Hermes's reasoning slot/callback even
+  around tool handoffs. `test_routing.py` verifies separation with synthetic
+  markers through Hermes's real streaming collector. Do not apply the legacy
+  HTTP thinking patch for this provider.
+- `Client.close()` / `cancel()` propagate to bound sessions and streams;
+  cross-thread stop is tested. No blind retry on errors.
+- Recognized 401/403 expire, 429 rate-limit, temporary 5xx and quota errors
+  give short sanitized messages. Current provider instance pauses the affected
+  model for a bounded retry delay (30 s for 429, 10 s for transient outage, or
+  structured retry hint). No raw RPC body is echoed; no automatic replay of a
+  partially completed prompt.
+- Each turn records numeric process-local metrics (latency, first-chunk time,
+  token/cache totals, compaction and errors). `hermes vibe-panel` exposes the
+  latest snapshot plus read-only Vibe allowance freshness/low-threshold state.
+  The optional Desktop pane is installed from `desktop/plugin.js` into
+  `desktop-plugins/vibe-panel`; reload Desktop plugins from Ctrl+K to load it.
+  Desktop visual rendering was not manually verified in this run. To install
+  its CLI companion manually: copy `desktop/__init__.py`, `desktop/plugin.yaml`
+  and `vibe_stock/panel.py` into the plugin directory as `__init__.py`,
+  `plugin.yaml` and `panel.py`, enable it as `vibe-panel`, copy
+  `desktop/plugin.js` to `desktop-plugins/vibe-panel/plugin.js`, then reload.
+- Prewarm is opt-in (`HERMES_VIBE_PREWARM=1`): starts at most one windowless
+  spare on client creation, idle-expires after 30 s and sends no dummy prompt.
+  In three trials each with six seconds of lead time, interval from `connect`
+  to `session/new` was median 4.581 s cold vs 1.184 s prepared. Not a
+  time-to-first-token or billing benchmark.
 
-In the Hermes Python environment with this folder on PYTHONPATH run `python -m unittest discover` offline. `benchmark.py`, `isolation_check.py`, `smoke_models.py` are LIVE and consume Vibe allowance. Run from an empty trusted folder. For usage.py use the Vibe interpreter, not Hermes Python.
+## Verification
 
-## Reliability and limits
+```sh
+python verify.py --installed
+```
 
-The isolated profile uses `enabled_tools = ["hermes_*", "mcp_hermes_*"]` at the top of config.toml. ACP starts in a fresh empty directory, not the user project. The allowlist is checked before each prompt. This is not an OS sandbox; trust the install, profile, parent directories and managed policy. The provider does not change standalone settings. A dead idle agent is replaced before the next prompt. There is deliberately no mid-prompt retry. Closing a bound client sends session/cancel when possible and terminates the child. Already executed host actions cannot be undone. No native session is restored across restarts.
+`verify.py` resolves the active Desktop Hermes install via `hermes --version`
+and its matching `.project-root` marker (not simply the newest environment),
+runs the full offline unittest suite under Hermes and the stock Vibe
+interpreter, validates the plugin, then runs `install.py --check` (file parity,
+pinned Vibe version, `pip check`). No live model prompts are sent. For another
+Hermes environment pass `--python PATH_TO_HERMES_PYTHON`. Omitting
+`--installed` runs source-only checks.
 
-Offline `python -c "from test_reliability import measure; print(measure())"` exercises 75 synthetic turns with the real lease manager and prompt builder. Five identical runs per version: 3 cold starts, 94,422 UTF-8 bytes before vs 77,247 after. Not a measurement of inference costs, speed or model quality.
+`python install.py --check-updates` queries PyPI metadata (read-only) and
+reports whether a newer official Vibe release exists; it never upgrades.
+`--repair-cli` force-reinstalls the pinned wheel. `benchmark.py`,
+`smoke_models.py`, `isolation_check.py` and the live parts of `test_routing.py`
+are opt-in tooling; do not run them in a chat install. Latest offline suite:
+**78 tests passed, 1 skipped** under Hermes, **4/4** isolation tests under Vibe
+(skipped test passes there), **6** panel tests, Node Desktop contract passed.
 
-## 0.4 integration
+## Chat-only / NAS install
 
-- Vibe's public ACP thought updates go to Hermes reasoning fields and callbacks, including on tool turns. Plain answer text never substitutes for missing provider reasoning. No Hermes core patch. `test_routing.py` uses synthetic markers through the Hermes streaming collector and exercises client cancellation and stream closure from another thread.
-- `Vibe ACP session totals` in agent.log shows numeric session metrics (latency in milliseconds, tokens, cache reads and detected compactions). In-memory totals expire by eviction after 128 distinct session keys or process exit. This is not an allowance estimate. Silent compaction may not be observable. After restart rely on Hermes history, not unchecked Vibe session IDs from deleted working directories.
-- Optional `HERMES_VIBE_PREWARM=1` in the gateway environment starts at most one spare per loaded provider instance on client construction. Expires after 30 seconds; consumes memory but sends no dummy inference. In three trials per mode with six seconds lead, median time from connect to session/new was 4.581s cold and 1.184s prepared. Not a time-to-first-token benchmark. Leave unset to disable.
-- `python install.py --check-updates` compares PyPI metadata and Python version with the CLI pin, without changing packages. POSIX path support is experimental, not a NAS deployment. Run `python -m unittest projects/vibe-stock/test_isolation.py` from the workspace with the Vibe interpreter for the stock config discovery check skipped under Hermes.
+See [`CHAT_INSTALL.md`](CHAT_INSTALL.md) for a runbook an agent can follow from
+chat: install non-interactively, relay `OPEN_URL`/`ENTER_CODE` from
+`vibe_login.py`, enable only `vibe-stock`, make one cheap verification call,
+and report before/after allowances. The repository is private; the owner must
+provide the source archive in chat or make the repository public. Never paste
+GitHub or OAuth tokens into chat.
 
 ## Maintenance
-Source: `vibe_stock/`; deployed copy: `%LOCALAPPDATA%\hermes\plugins\vibe-stock`. Copy just the .py files and plugin.yaml after validation. Run `hermes plugins validate projects/vibe-stock/vibe_stock` from the Hermes workspace. Run `test_stock.py` in the matching Hermes interpreter with its package root and dependencies on PYTHONPATH. `smoke_models.py` is a LIVE test and consumes allowance for every available model. After replacing files, disable then re-enable only this plugin with `hermes plugins enable vibe-stock --no-allow-tool-override` after `hermes plugins disable vibe-stock`. Verify a new session. This uses internal Hermes ACP and approval helpers, so rerun tests after updates. Disable with `hermes plugins disable vibe-stock`; no default changes needed.
+
+Source lives in `vibe_stock/`; deploy a verified copy to
+`%LOCALAPPDATA%\hermes\plugins\vibe-stock` (Windows) or
+`$HERMES_HOME/plugins/vibe-stock` (POSIX). After replacing files, run:
+
+```sh
+hermes plugins disable vibe-stock
+hermes plugins enable vibe-stock --no-allow-tool-override
+```
+
+and verify a **new** session. `hermes plugins validate <dir>` must pass. The
+provider uses some internal Hermes helpers (ACP client/bridge, approval gate,
+session context) and is pinned to Hermes 1.0.x interfaces; run `verify.py` after
+Hermes updates. Disable with `hermes plugins disable vibe-stock`. No Hermes
+core patch is used. Recommended limits: keep it on Nano/Flash for daily use and
+do not run broad live model sweeps; allowance is finite.
