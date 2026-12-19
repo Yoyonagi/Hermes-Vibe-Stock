@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.0
+
+- Pause the ACP model timeout while the Hermes approval gate waits. Reject expired parked reads after transcript matching; parked mode remains opt-in.
+- Isolate Hermes auxiliary requests from the chat meter, diagnostics and warm session. Include confirmed ACP compactions in the display only.
+
+- Use ACP active context in matching native Hermes 1.0.7 gateway usage frames. Keep raw counters and compressor state separate. Live verification: 6,620 / 400,000 active, 6,600 prompt tokens on a single isolated Flash turn. Windows Desktop 1.0.7 status bar verified separately: 15.6k/400k (4%) for 15,566 active and 15,526 prompt tokens. Category estimates remain Hermes estimates.
+
 ## 0.14.0
 
 - Preserve successful native compactions and report silent context reductions without forcing a replay. Interrupted and failed compactions remain ineligible for reuse.

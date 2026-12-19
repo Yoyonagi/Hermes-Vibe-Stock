@@ -319,6 +319,175 @@ class Parked(unittest.TestCase):
                 self.assertEqual(result["content"][0]["text"], str(i))
                 self.assertEqual(result["isError"], i == 2)
 
+    def test_delivery_race_only_replays_expired_waiter(self):
+        for outcome, error in (
+            ("expired", None),
+            ("invalid", ValueError),
+            ("abort", ValueError),
+            ("cancel", InterruptedError),
+            ("validation", PermissionError),
+        ):
+            with self.subTest(outcome=outcome):
+                self._delivery_race(outcome, error)
+
+    def _delivery_race(self, outcome, error):
+        import os
+        import threading
+        from unittest.mock import Mock, patch
+
+        from vibe_stock import bridge, warm
+
+        self.addCleanup(warm.drain)
+        with ThreadPoolExecutor() as pool:
+            h = Handoff(TOOLS)
+            h.batch_window = 0
+            tokens = queue.Queue()
+            timeout = threading.Event()
+
+            def notify(token):
+                token.ready.wait = lambda seconds: timeout.wait(3)
+                tokens.put(token)
+
+            h.park_notify = notify
+            waiter = pool.submit(h.reply, "tools/call", {"name": "read_file"})
+            token = tokens.get(timeout=2)
+            (call,) = h.end()
+            history = [{"role": "user", "content": "original question"}]
+            scope = outcome.encode()
+            key = warm.digest([scope.hex(), "park-read-v1"])
+            owner = Mock()
+            owner.proc.poll.return_value = None
+            owner.cancelled.is_set.return_value = False
+            with warm.lease(key, history) as (item, _):
+                item.owner, item.h = owner, h
+                item.parked = (None, token)
+                item.mark = warm.checkpoint(history, "", [call])
+            history.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": call.id,
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": call.function.arguments,
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": "already read",
+                    },
+                ]
+            )
+
+            def validate():
+                if outcome == "abort":
+                    h.abort()
+                timeout.set()
+                self.assertTrue(waiter.result(timeout=2)["isError"])
+                if outcome == "invalid":
+                    history[-1]["tool_call_id"] = "wrong"
+                if outcome == "cancel":
+                    owner.cancelled.is_set.return_value = True
+                if outcome == "validation":
+                    raise PermissionError("workspace")
+
+            owner.validate_read.side_effect = validate
+            prompts = []
+
+            def rpc(method, **params):
+                prompts.append(params["prompt"])
+                yield {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": "ok"},
+                }
+                return {"stopReason": "end_turn"}
+
+            def start(fresh, *args):
+                self.assertIsNot(fresh.owner, owner)
+                self.assertIsNone(fresh.claim)
+                fresh.owner.inbox = queue.Queue()
+                fresh.h = Handoff(TOOLS)
+                fresh.session = {"sessionId": "cold"}
+                fresh.rpc = rpc
+
+            with (
+                patch.dict(os.environ, HERMES_VIBE_PARK_READS="1"),
+                patch.object(bridge, "ready"),
+                patch.object(warm, "session_id", return_value=None),
+                patch.object(bridge.resume, "scope", return_value=(scope, None)),
+                patch.object(warm.Lease, "start", start),
+            ):
+                events = bridge.Client().events("m", history, None, 10, TOOLS, None)
+                if error:
+                    with self.assertRaises(error):
+                        list(events)
+                    self.assertFalse(prompts)
+                else:
+                    self.assertEqual(list(events)[-1]["handoff"], [])
+                    self.assertEqual(
+                        prompts, [bridge.prepare(history, TOOLS, model="m")[1]]
+                    )
+                    owner.cancel.assert_called_once()
+                owner.validate_read.assert_called_once()
+
+    def test_read_expires_while_matching_long_history(self):
+        from unittest.mock import Mock, patch
+
+        from vibe_stock import warm
+        from vibe_stock.handoff import PendingRead
+
+        self.addCleanup(warm.drain)
+        history = [{"role": "user", "content": "read"}]
+        h = Handoff(TOOLS)
+        h.reply("tools/call", {"name": "read_file", "arguments": {"path": "x"}})
+        calls = h.end()
+        token = PendingRead(calls[0].id)
+        h.pending = token
+        with warm.lease("expiry", history) as (item, _):
+            item.owner = Mock()
+            item.owner.proc.poll.return_value = None
+            item.h = h
+            item.parked = (None, token)
+            item.mark = warm.checkpoint(history, "", calls)
+        call = calls[0]
+        history.extend(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "function": {
+                                "name": "read_file",
+                                "arguments": call.function.arguments,
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": call.id, "content": "already read"},
+            ]
+        )
+        match = warm.delta
+
+        def expire(*args, **kwargs):
+            tail = match(*args, **kwargs)
+            self.assertTrue(tail)
+            h.abort()
+            return tail
+
+        with (
+            patch.object(warm, "delta", expire),
+            warm.lease("expiry", history) as (fresh, tail),
+        ):
+            self.assertIsNone(tail)
+            self.assertIsNot(fresh, item)
+            item.owner.cancel.assert_called_once()
+
     def test_only_parked_lease_matches_reordered_result_set(self):
         from unittest.mock import Mock
 

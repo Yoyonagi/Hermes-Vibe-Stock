@@ -75,9 +75,11 @@ Check both PAYG flags and never enable API key fallback for this plugin.
 
 Run `python verify.py` on a trusted checkout first. With provider sessions idle, run `python install.py --update-provider`. It stages and verifies just the provider, saves the previous directory under `HERMES_HOME/vibe-stock-backups`, and prints an ID. Restore with `python install.py --rollback-provider ID`. Ordinary swap errors attempt restoration; do not interrupt the two renames. No CLI, login profile, panel or default model changes. Reload with `hermes plugins disable vibe-stock` then `hermes plugins enable vibe-stock --no-allow-tool-override`. Check `hermes plugins show vibe-stock`. `python verify.py --installed` compares against the current checkout, not a rolled-back version.
 
-## Operation (0.14.0)
+## Operation (0.15.0)
 
-Vibe owns its working context. Completed native compactions and unexplained occupancy drops keep healthy sessions alive. Failed or unfinished compaction, cancellation, a changed Hermes transcript or a dead process still require recovery. Panel 1.5 shows latest profile-wide Vibe context in the status bar for five minutes after the latest turn (polls every minute). Hover for exact tokens. A confirmed compaction is marked on that turn; a drop alone is not proof. This does not replace the built-in Hermes meter or disable Hermes compression.
+Vibe owns its working context. Completed native compactions and unexplained occupancy drops keep healthy sessions alive. Failed or unfinished compaction, cancellation, a changed Hermes transcript or a dead process still require recovery. Panel 1.5 shows latest profile-wide Vibe context in the status bar for five minutes after the latest turn (polls every minute). Hover for exact tokens. A confirmed compaction is marked on that turn; a drop alone is not proof. The companion is separate from the native meter.
+
+On Hermes 1.0.7, the provider also wraps `gateway.session_usage.usage_stats`, `tui_usage` and `agent.context_breakdown.compute_session_context_breakdown` in memory after a valid ACP occupancy report. Only matching Vibe turns get a different nested `usage` context display. The displayed compression count includes successful confirmed ACP compactions observed for this session in this process, never inferred drops. Auxiliary requests such as chat titles do not replace the main context sample. No Hermes files, compressor settings, raw prompt counts, or billing data are changed. This is a private integration, not a supported provider API. A serialized stats-only snapshot, different Hermes version, no occupancy, or a stale/mismatched chat falls back to the original meter. Launch with `HERMES_VIBE_NATIVE_METER=0` to disable. Restart the gateway to unload the in-memory wrappers completely.
 
 Experimental: `HERMES_VIBE_PARK_READS=1` in the launching environment holds the first read batch inside the existing ACP prompt. Unset it for normal queued batching. Up to four calls arriving within 75 ms can join: `read_file`, `search_files`, `skills_list`, `skill_view`, `web_search`, `web_extract`. Late requests after sealing are rejected. Only exact transcript and call matches receive text results, routed by ID even if returned out of order. Hermes still approves and executes tools; writes never park. The 15 s pending lease does not persist. Slow approvals, edits or expiry can force normal history replay. See BENCHMARK.md. No guarantee of lower cost or latency.
 
@@ -172,8 +174,7 @@ are opt-in tooling; do not run them in a chat install. Latest offline suite:
 See [`CHAT_INSTALL.md`](CHAT_INSTALL.md) for a runbook an agent can follow from
 chat: install non-interactively, relay `OPEN_URL`/`ENTER_CODE` from
 `vibe_login.py`, enable only `vibe-stock`, make one cheap verification call,
-and report before/after allowances. The repository is private; the owner must
-provide the source archive in chat or make the repository public. Never paste
+and report before/after allowances. Use a tagged release from the public repository. Never paste
 GitHub or OAuth tokens into chat.
 
 ## Maintenance

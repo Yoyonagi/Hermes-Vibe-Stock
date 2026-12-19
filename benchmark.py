@@ -1,6 +1,7 @@
 import time
 
 from gateway.session_context import _SESSION_ID
+
 from vibe_stock import Client, warm
 
 _SESSION_ID.set("isolated-benchmark")

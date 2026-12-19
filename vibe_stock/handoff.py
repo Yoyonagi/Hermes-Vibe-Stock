@@ -70,6 +70,10 @@ def _read_failed(message):
     return isinstance(envelope, dict) and bool(envelope.get("error"))
 
 
+class ExpiredRead(ValueError):
+    """The HTTP waiter timed out before its validated results arrived."""
+
+
 class PendingRead:
     def __init__(self, call_id):
         self.call_id = call_id
@@ -122,6 +126,7 @@ class Handoff:
         with self.lock:
             if self.pending is not None:
                 raise RuntimeError("Pending read not resolved")
+            self._expired = None
             self.park_notify = None
             self._turn = object()
             self.calls = []
@@ -147,7 +152,7 @@ class Handoff:
                 if v in ("2025-03-26", "2025-06-18", "2025-11-25")
                 else "2025-11-25",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hermes", "version": "0.14.0"},
+                "serverInfo": {"name": "hermes", "version": "0.15.0"},
                 "instructions": "These functions request execution by Hermes. Batch up to four independent read-only lookups. Other actions must be requested alone. Then stop.",
             }
         if method == "ping":
@@ -178,6 +183,7 @@ class Handoff:
             pending.ready.wait(20)
             with self.lock:
                 if self.pending is pending:
+                    self._expired = pending
                     self.pending = None
                     pending.ready.set()
                 if call_id in pending.results:
@@ -193,8 +199,11 @@ class Handoff:
         if isinstance(messages, dict):
             messages = [messages]
         with self.lock:
-            if token is None or token is not self.pending or self.active:
-                raise ValueError("Invalid or expired read batch")
+            expired = token is not None and token is self._expired
+            if not expired and (
+                token is None or token is not self.pending or self.active
+            ):
+                raise ValueError("Invalid read batch")
             expected = {call.id for call in self.calls}
             results = {}
             for message in messages:
@@ -213,6 +222,8 @@ class Handoff:
                 }
             if len(results) != len(self.calls):
                 raise ValueError("Incomplete read batch")
+            if expired:
+                raise ExpiredRead("Read waiter expired")
             token.results = results
             # Continue this ACP prompt atomically, retaining its duplicate filter.
             self.pending = self.park_notify = None
@@ -223,6 +234,7 @@ class Handoff:
 
     def abort(self):
         with self.lock:
+            self._expired = None
             self.active = False
             if self.pending is not None:
                 self.pending.full.set()

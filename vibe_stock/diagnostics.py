@@ -32,6 +32,7 @@ class Turn:
         self.summary = None
         self.context = None
         self.compacting = self.compaction_failed = False
+        self._compaction_ids = set()
         self.prior_prompt_ms = 0
         self.counts = Counter(
             turns=1,
@@ -92,8 +93,15 @@ class Turn:
             elif status == "completed" and (
                 kind == "compaction_update" or title == "Compacted conversation history"
             ):
+                keys = ("compactionId", "toolCallId", "eventId", "id")
+                ident = next((event[k] for k in keys if event.get(k) is not None), None)
+                if isinstance(ident, (str, int)) and not isinstance(ident, bool):
+                    if ident not in self._compaction_ids:
+                        self._compaction_ids.add(ident)
+                        self.counts["acp_compactions"] += 1
+                elif self.compacting or not self.counts["acp_compactions"]:
+                    self.counts["acp_compactions"] += 1
                 self.compacting = False
-                self.counts["acp_compactions"] = 1
             else:
                 self.compacting = True
         content = event.get("content")
@@ -171,6 +179,8 @@ class Turn:
                 and self.counts["acp_compactions"]
                 and not self.compaction_failed
             )
+            if totals["last_compacted"] and not self.compacting:
+                totals["completed_compactions"] += self.counts["acp_compactions"]
             if self.context is not None:
                 totals["context_used"], totals["context_size"] = self.context
             else:

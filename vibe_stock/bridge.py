@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
@@ -21,7 +22,7 @@ from agent.acp_openai_bridge import (
 
 from . import diagnostics, panel, resume, warm
 from .capabilities import model_capabilities, select_effort
-from .handoff import PendingRead
+from .handoff import ExpiredRead, PendingRead
 from .isolation import agent_doc, check_workspace, isolated_workspace
 
 
@@ -554,6 +555,168 @@ class ManagedStream:
             self.chunks.close()
 
 
+_meter_lock = threading.Lock()
+_meter_samples = {}
+
+
+def _auxiliary(kwargs):
+    # Hermes propagates the parent chat ID to title and other helper requests.
+    # Capture the scope before returning a lazy stream to a different thread.
+    module = sys.modules.get("agent.auxiliary_client")
+    scope = getattr(module, "_RELAY_AUX_CALL_CONTEXT", None)
+    if scope is not None and scope.get(None) is not None:
+        return True
+    fmt = kwargs.get("response_format") or (kwargs.get("extra_body") or {}).get(
+        "response_format"
+    )
+    schema = fmt.get("json_schema") if isinstance(fmt, dict) else None
+    return isinstance(schema, dict) and schema.get("name") == "session_title"
+
+
+def _meter_key(sid, cwd):
+    if not isinstance(sid, str) or not sid:
+        return None
+    try:
+        from hermes_constants import get_hermes_home
+
+        return warm.digest([str(get_hermes_home()), str(cwd), sid])
+    except (ImportError, RuntimeError, OSError):
+        return None
+
+
+def _connect_meter():
+    """Optional per-process display adapter. Never write into compressor or API usage."""
+    if os.environ.get("HERMES_VIBE_NATIVE_METER", "1") != "1":
+        return
+    try:
+        import hermes_cli
+
+        if getattr(hermes_cli, "__version__", None) != "1.0.7":
+            return
+        from gateway import session_usage as gateway
+
+        with _meter_lock:
+            stats, render = gateway.usage_stats, gateway.tui_usage
+            from agent import context_breakdown as breakdown
+
+            compute = breakdown.compute_session_context_breakdown
+            if (
+                compute.__module__ == breakdown.__name__
+                and not hasattr(compute, "__wrapped__")
+                and (
+                    getattr(stats, "_vibe_meter_v2", False)
+                    or stats.__module__ == gateway.__name__
+                    or getattr(stats, "_vibe_meter_v1", False)
+                )
+            ):
+
+                def desktop_context(agent, messages=None):
+                    result = compute(agent, messages)
+                    if getattr(agent, "provider", None) != "vibe-stock":
+                        return result
+                    try:
+                        frame = gateway.usage_stats(agent)
+                        if getattr(frame, "occupancy", None):
+                            display = gateway.tui_usage(frame)
+                            return {
+                                **result,
+                                **{
+                                    k: display[k]
+                                    for k in (
+                                        "context_max",
+                                        "context_used",
+                                        "context_percent",
+                                        "context_source",
+                                        "context_estimated",
+                                    )
+                                },
+                            }
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "Desktop context unavailable", exc_info=True
+                        )
+                    return result
+
+                vars(breakdown)["compute_session_context_breakdown"] = desktop_context
+            if getattr(stats, "_vibe_meter_v2", False):
+                return
+            legacy = (
+                getattr(stats, "_vibe_meter_v1", False)
+                and stats.__module__ == render.__module__
+            )
+            if not legacy and any(
+                getattr(fn, "__module__", None) != gateway.__name__
+                or hasattr(fn, "__wrapped__")
+                for fn in (stats, render)
+            ):
+                return
+
+            class DisplayStats(dict):
+                # Local annotation only, not a new field in Hermes's wire protocol.
+                occupancy = None
+
+                def __reduce__(self):
+                    return dict, (dict(self),)
+
+            def usage_stats(agent):
+                result = stats(agent)
+                if (
+                    os.environ.get("HERMES_VIBE_NATIVE_METER", "1") != "1"
+                    or result.get("provider") != "vibe-stock"
+                    or result.get("fallback_model")
+                ):
+                    return result
+                client = getattr(agent, "client", None)
+                lookup = getattr(client, "_vibe_occupancy", None)
+                if not callable(lookup):
+                    return result
+                try:
+                    sample = lookup(
+                        getattr(agent, "session_id", None),
+                        result.get("model"),
+                        result.get("last_prompt_tokens"),
+                    )
+                except Exception:  # noqa: BLE001 - optional display
+                    return result
+                if not isinstance(sample, tuple) or len(sample) != 3:
+                    return result
+                used, size, confirmed = sample
+                if type(confirmed) is not int or confirmed < 0:
+                    return result
+                if (
+                    type(used) is not int
+                    or type(size) is not int
+                    or not 0 <= used <= size < 2**53
+                    or not size
+                ):
+                    return result
+                out = DisplayStats(result)
+                out.occupancy = sample
+                return out
+
+            def tui_usage(stats):
+                output = render(stats)
+                if isinstance(stats, DisplayStats) and stats.occupancy:
+                    used, size, confirmed = stats.occupancy
+                    if confirmed:
+                        output["compressions"] = (
+                            output.get("compressions", 0) + confirmed
+                        )
+                    output.update(
+                        context_used=used,
+                        context_max=size,
+                        context_percent=round(used / size * 100),
+                        context_source="provider_usage",
+                        context_estimated=False,
+                    )
+                return output
+
+            vars(usage_stats).update(_vibe_meter_v1=True, _vibe_meter_v2=True)
+            vars(gateway).update(tui_usage=tui_usage, usage_stats=usage_stats)
+    except (ImportError, AttributeError, RuntimeError):
+        logging.getLogger(__name__).debug("Native meter unavailable", exc_info=True)
+
+
 class Client(ACPClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -657,6 +820,16 @@ class Client(ACPClient):
 
         seq = 0
 
+        def timed_approval(name, description):
+            # The Hermes gate owns its timeout. Pause only the time inside it,
+            # not ACP processing, and never reset the remaining model budget.
+            nonlocal deadline
+            start = time.monotonic()
+            try:
+                return ask(name, description)
+            finally:
+                deadline += time.monotonic() - start
+
         def rpc(method, **params):
             nonlocal seq, deadline
             approvals = ApprovalContext()
@@ -696,7 +869,9 @@ class Client(ACPClient):
                             id=packet["id"],
                             result={
                                 "outcome": approvals.decide(
-                                    packet["params"], ask, cancelled=self.cancelled
+                                    packet["params"],
+                                    timed_approval,
+                                    cancelled=self.cancelled,
                                 )
                                 if method == "session/prompt"
                                 and packet["params"].get("sessionId")
@@ -736,7 +911,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities={"session": {"compaction": {}}},
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.14.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.15.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(
@@ -759,6 +934,16 @@ class Client(ACPClient):
         with self.connect(timeout_seconds) as (session, _, __):
             return values(options(session)["model"])
 
+    def _vibe_occupancy(self, sid, model, last):
+        if self.is_closed or self.cancelled.is_set() or not last:
+            return None
+        key = _meter_key(sid, self._acp_cwd)
+        with _meter_lock:
+            _, record = _meter_samples.get(key, (None, None))
+        if record and record[:2] == (model, last) and time.monotonic() < record[3]:
+            return record[2]
+        return None
+
     def events(
         self,
         model,
@@ -770,9 +955,18 @@ class Client(ACPClient):
         *,
         stream_tool_text=False,
         control=None,
+        auxiliary=False,
     ):
         ready(model)
-        sid = warm.session_id()
+        sid = None if auxiliary else warm.session_id()
+        slot = _meter_key(sid, self._acp_cwd)
+        generation = object()
+        if slot:
+            with _meter_lock:
+                _meter_samples.pop(slot, None)
+                _meter_samples[slot] = (generation, None)
+                if len(_meter_samples) > 128:
+                    _meter_samples.pop(next(iter(_meter_samples)))
         key, store = resume.scope(
             sid,
             child_env()["VIBE_HOME"],
@@ -794,13 +988,15 @@ class Client(ACPClient):
                 store = resume.Store(store.directory, key)
         try:
             with warm.lease(key, messages, sid=sid, store=store) as (item, tail):
-                if not tail:
-                    item.owner = type(self)(acp_cwd=self._acp_cwd)
-                item.owner.request_model = model
-                with (
-                    self.bound(item.owner),
-                    (control or ManagedStream()).bind(item.owner),
-                ):
+
+                def setup(tail, bindings):
+                    if not tail:
+                        item.owner = type(self)(acp_cwd=self._acp_cwd)
+                    item.owner.request_model = model
+                    bindings.enter_context(self.bound(item.owner))
+                    bindings.enter_context(
+                        (control or ManagedStream()).bind(item.owner)
+                    )
                     if not tail:
                         item.owner.instructions, prompt = prepare(
                             messages,
@@ -820,6 +1016,28 @@ class Client(ACPClient):
                         _, prompt = prepare(tail, tools, choice, continuation=True)
                     check_images(model, prompt)
                     item.owner.turn_timeout = timeout
+                    return tail, prompt
+
+                with ExitStack() as bindings:
+                    tail, prompt = setup(tail, bindings)
+                    if park and item.parked is not None:
+                        it, pending = item.parked
+                        item.owner.validate_read()
+                        try:
+                            item.h.deliver(pending, tail)
+                        except ExpiredRead:
+                            if item.owner.cancelled.is_set():
+                                raise InterruptedError(
+                                    "Vibe read interrupted"
+                                ) from None
+                            # No prompt was sent. Drop the suspended session and
+                            # use the normal cold path once, with all tool results.
+                            bindings.close()
+                            item.close()
+                            item.park_host = item.last_context = None
+                            item.turns = item.metrics.prior_prompt_ms = 0
+                            item.metrics.counts["warm_hits"] = 0
+                            tail, prompt = setup(None, bindings)
                     logging.getLogger(__name__).info(
                         "Vibe ACP reuse=%s bound=%s messages=%d/%d effort=%s",
                         bool(tail),
@@ -831,9 +1049,6 @@ class Client(ACPClient):
                     h = item.h
                     parts = []
                     if park and item.parked is not None:
-                        it, pending = item.parked
-                        item.owner.validate_read()
-                        h.deliver(pending, tail)
                         item.metrics.counts["delivered_reads"] = len(tail)
                         item.park_host = None
                         item.parked = None
@@ -897,6 +1112,22 @@ class Client(ACPClient):
                 snapshot = diagnostics.snapshot(sid)
                 logging.getLogger(__name__).info("Vibe ACP session totals %s", snapshot)
                 panel.publish(snapshot)
+        if sid and item.metrics.context and not self.cancelled.is_set():
+            _connect_meter()
+            with _meter_lock:
+                if _meter_samples.get(slot) == (generation, None):
+                    _meter_samples[slot] = (
+                        generation,
+                        (
+                            model,
+                            item.metrics.counts["input_tokens"],
+                            (
+                                *item.metrics.context,
+                                snapshot.get("completed_compactions", 0),
+                            ),
+                            time.monotonic() + 86400,
+                        ),
+                    )
         yield {"sessionUpdate": "done", "result": result, "handoff": calls}
 
     def _create_chat_completion(
@@ -950,6 +1181,7 @@ class Client(ACPClient):
             _effective_timeout(timeout),
             tools,
             tool_choice,
+            auxiliary=_auxiliary(kwargs),
             stream_tool_text=stream and not required,
             control=control,
         )

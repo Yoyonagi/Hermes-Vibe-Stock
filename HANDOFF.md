@@ -6,7 +6,9 @@ Do not put credentials, tokens, profiles, or personal data from the Hermes
 state in this repository. Current target: **Hermes 1.0.7 / Windows 11**, with
 Linux/NAS paths tested separately on an older release.
 
-## Current working version: 0.14.0
+## Current working version: 0.15.0
+
+Native context: check `test_native_meter.py` on 1.0.7. Account for per-request clients, not just agent.client. Recheck renderer, cross-process settlement and plugin loading after Hermes upgrades.
 
 The former reset heuristic is now telemetry only (`context_drops`). Retain the same ACP session on successful Vibe compaction with a matching Hermes transcript. The stock Hermes compressor reads usage.prompt_tokens; never substitute ACP occupancy. Companion status is profile-wide, not chat-bound.
 
@@ -18,7 +20,7 @@ Use `check_controls.py --check-options` with Hermes Python in a quiet profile. I
 
 Parked reads are experimental and opt-in. Before broadening coverage, test Desktop denial and Stop, slow approvals and model-specific behavior. Two-file Flash streaming and four-way loopback routing passed. Do not equate one ACP prompt with one billed model call.
 
-Windows Hermes 1.0.7, stock Vibe 3.2.4. See README and CHANGELOG for current defaults. Prewarm and resume are on by default. SFW NAS last confirmed on 0.5.0. Remaining checks: Desktop approval/deny, Stop and panel rendering, real long chats and a separate NAS upgrade. The notes below are historical, not deployment instructions.
+Windows Hermes 1.0.7, stock Vibe 3.2.4. See README and CHANGELOG for current defaults. Prewarm and resume are on by default. SFW NAS baseline before this release: Hermes 1.0.7 with provider 0.14.0. `test_gateway_decisions.py` uses the real pending gate with an isolated notifier and simulated clock. Desktop separately reads `compute_session_context_breakdown`, overriding the usage frame. Test both. Remaining checks: Desktop approval/deny, Stop and panel rendering, real long chats and a separate NAS upgrade. The notes below are historical, not deployment instructions.
 
 ## Historical snapshot (2026-12-18)
 

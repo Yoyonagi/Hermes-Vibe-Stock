@@ -1,6 +1,7 @@
 import concurrent.futures
 
 from gateway.session_context import _SESSION_ID
+
 from vibe_stock import Client, warm
 
 

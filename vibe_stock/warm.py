@@ -250,6 +250,15 @@ def lease(key, messages, *, sid=None, store=None):
             and item.owner.proc.poll() is None
         ):
             tail = delta(item.mark, messages, parked=item.parked is not None)
+            # Matching a large transcript can outlast the HTTP wait. Replay the
+            # transcript (including its tool results), never rerun the tool.
+            if tail and item.parked is not None:
+                with item.h.lock:
+                    if (
+                        item.h.pending is not item.parked[1]
+                        or time.monotonic() >= item.until
+                    ):
+                        tail = None
         if not tail:
             item.close()
             item = None

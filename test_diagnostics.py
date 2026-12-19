@@ -183,6 +183,31 @@ class Context(unittest.TestCase):
         self.assertEqual(stats["hermes_compactions"], 1)
         self.assertEqual(stats["acp_compactions"], 1)
 
+    def test_distinct_confirmed_compactions_in_one_turn(self):
+        from vibe_stock import diagnostics
+
+        for field in ("compactionId", "toolCallId", "eventId", None):
+            sid = f"multi-{field}"
+            turn = diagnostics.Turn(sid)
+            for index in (1, 2):
+                event = {"sessionUpdate": "compaction_update"}
+                if field:
+                    event[field] = 0 if index == 2 else str(index)
+                else:
+                    turn.event(dict(event, status="in_progress"))
+                if field == "toolCallId":
+                    event.update(
+                        sessionUpdate="tool_call_update",
+                        title="Compacted conversation history",
+                    )
+                for _ in range(2):
+                    turn.event(dict(event, status="completed"))
+            turn.finish(False)
+            stats = diagnostics.snapshot(sid)
+            self.assertEqual(stats["acp_compactions"], 2)
+            self.assertEqual(stats["completed_compactions"], 2)
+            self.assertEqual(stats["last_compacted"], 1)
+
     def test_failed_or_interrupted_compaction(self):
         for status in ("failed", "cancelled", "in_progress"):
             with warm.lease(status, [], sid=status) as (item, _):
@@ -191,6 +216,7 @@ class Context(unittest.TestCase):
                 )
                 item.mark = warm.checkpoint([], "answer", [])
             self.assertNotIn(status, warm.idle)
+            self.assertFalse(item.metrics.counts["acp_compactions"])
 
     def test_native_updates_without_session_binding(self):
         for kind in ("compaction_update", "compaction_summary_chunk"):
