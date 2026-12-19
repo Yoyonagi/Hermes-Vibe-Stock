@@ -43,7 +43,7 @@ class Stock(ProviderProfile):
     def create_client(self, **kwargs):
         import os
 
-        if os.environ.get("HERMES_VIBE_PREWARM") == "1":
+        if os.environ.get("HERMES_VIBE_PREWARM", "1") == "1":
             from . import warm
             from .bridge import prewarm
 

@@ -57,7 +57,7 @@ const fields = [
   ["Hermes compactions", "hermes_compactions"], ["ACP compactions", "acp_compactions"],
   ["Usage reports", "usage_reports"], ["Reported tokens", "total_tokens"],
   ["Input", "input_tokens"], ["Output", "output_tokens"], ["Thought", "thought_tokens"],
-  ["Cache read", "cached_read_tokens"], ["Cache write", "cached_write_tokens"],
+  ["Cache read (tokens)", "cached_read_tokens"], ["Cache write (tokens)", "cached_write_tokens"],
 ];
 function Pane({storage}) {
   const {query, report, limit, fresh, low} = useReport();
@@ -65,6 +65,15 @@ function Pane({storage}) {
   const c = report?.counts || {};
   const count = key => Number.isSafeInteger(c[key]) && c[key] >= 0 ? c[key] : null;
   const avg = (ms, n) => count(n) && count(ms) != null ? `${Math.round(c[ms]/c[n])} ms` : "—";
+  const metric = key => {
+    const value = count(key);
+    if (!key.endsWith("_tokens")) return value;
+    const reports = count(key.replace(/_tokens$/, "_reports"));
+    // Legacy snapshots cannot distinguish missing usage fields from zero.
+    return reports || (reports == null && count("usage_reports") && value > 0) ? value : null;
+  };
+  const used = count("context_used"), size = count("context_size");
+  const output = count("rate_output_tokens"), elapsed = count("rate_elapsed_ms");
   const row = (label, value) => jsx("div", {
     style:{display:"flex",justifyContent:"space-between",gap:12,paddingBlock:3},
     children:[label, jsx("strong", {children:value ?? "—"}, "value")],
@@ -84,9 +93,13 @@ function Pane({storage}) {
     jsx("p", {children:jsx("button", {disabled:query.isFetching, onClick:()=>query.refetch(), children:"Reread local files"})},"reload"),
     jsx("strong", {children:"Latest Vibe session · this profile"},"session"),
     jsx("p", {children:count("turns") ? (Number.isSafeInteger(report.updated) ? new Date(report.updated*1000).toLocaleString() : "Time unavailable") : "No completed turns recorded"},"stamp"),
-    ...fields.map(([label,key])=>row(label,key.endsWith("tokens") && !count("usage_reports") ? null : count(key))),
+    ...fields.map(([label,key])=>row(label,metric(key))),
     row("Mean turn",avg("latency_ms","turns")),row("Mean first chunk",avg("first_chunk_ms","first_chunks")),
-    jsx("p", {children:"Session totals, not billing. No provider refresh or spending controls."},"note"),
+    row("Mean first event",avg("first_event_ms","first_events")),
+    row("Mean first answer",avg("first_answer_ms","first_answers")),
+    row("Last context",size && used != null ? `${used} / ${size} tokens (${(100*used/size).toFixed(1)}%)` : null),
+    row("Output / turn time",elapsed && output != null ? `${(1000*output/elapsed).toFixed(1)} tokens/s` : null),
+    jsx("p", {children:"First chunk includes thoughts. Answer timing measures ACP text arrival. Output rate uses full turn time for reported output, not generation speed. Session totals, not billing. No provider refresh or spending controls."},"note"),
   ]});
 }
 

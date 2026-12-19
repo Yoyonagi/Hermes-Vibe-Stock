@@ -63,6 +63,7 @@ class Routing(TestCase):
                 item.h.reply("tools/call", {"name": "read_file", "arguments": {}})
                 yield marker("thought", "AFTER")
                 yield marker("message", "Queued")
+                self.assertEqual(item.metrics.counts["first_answers"], 0)
                 return {"stopReason": "end_turn"}
 
             item.rpc = rpc

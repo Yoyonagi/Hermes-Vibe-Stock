@@ -51,7 +51,7 @@ class Stock(unittest.TestCase):
             ]
         )
         self.assertIn("prior", str(v))
-        self.assertIn("context", str(v))
+        self.assertNotIn("context", str(v))
         self.assertEqual(v[-1]["mimeType"], "image/png")
         with self.assertRaises(ValueError):
             blocks(

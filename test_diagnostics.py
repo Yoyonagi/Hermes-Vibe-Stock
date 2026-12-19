@@ -25,6 +25,72 @@ class Context(unittest.TestCase):
             fresh = warm.checkpoint([summary], "ok", [])
             self.assertEqual(warm.delta(fresh, [summary, answer, *prev]), prev)
 
+    def test_event_thought_and_visible_answer_have_separate_clocks(self):
+        from vibe_stock import diagnostics
+
+        sid = "visibility"
+        with patch.object(diagnostics, "clock") as now:
+            now.return_value = 10
+            turn = diagnostics.Turn(sid)
+            now.return_value = 10.125
+            turn.event({"sessionUpdate": "tool_call"})
+            now.return_value = 10.25
+            turn.event(
+                {"sessionUpdate": "agent_thought_chunk", "content": {"text": "x"}}
+            )
+            message = {"sessionUpdate": "agent_message_chunk", "content": {"text": " "}}
+            turn.event(message)
+            message["content"]["text"] = "hidden"
+            turn.event(message, visible=False)
+            now.return_value = 11
+            message["content"]["text"] = "answer"
+            turn.event(message)
+            now.return_value = 12
+            turn.event(message)
+            turn.finish(False)
+            diagnostics.Turn(sid).finish(True)
+        stats = diagnostics.snapshot(sid)
+        self.assertEqual(stats["first_event_ms"], 125)
+        self.assertEqual(stats["first_chunk_ms"], 250)
+        self.assertEqual(stats["first_answer_ms"], 1000)
+        self.assertEqual(stats["first_events"], 1)
+        self.assertEqual(stats["first_answers"], 1)
+
+    def test_latest_context_and_matched_output_duration(self):
+        from vibe_stock import diagnostics
+
+        sid = "occupancy"
+        with patch.object(diagnostics, "clock") as now:
+            now.return_value = 0
+            for i, usage in enumerate(
+                (
+                    {"outputTokens": 12, "cachedReadTokens": 0},
+                    {"totalTokens": 40, "outputTokens": True, "cachedReadTokens": -1},
+                    {"outputTokens": 50},
+                )
+            ):
+                turn = diagnostics.Turn(sid)
+                if i < 2:
+                    for used, size in [(9, 20), (i, 30), (True, 10), (6, 0), (-1, 4)]:
+                        turn.event(
+                            {
+                                "sessionUpdate": "usage_update",
+                                "used": used,
+                                "size": size,
+                            }
+                        )
+                turn.usage(usage)
+                now.return_value = (2, 8, 8)[i]
+                turn.finish(False)
+        stats = diagnostics.snapshot(sid)
+        self.assertEqual((stats["context_used"], stats["context_size"]), (1, 30))
+        self.assertEqual(stats["cached_read_reports"], 1)
+        self.assertEqual(stats["cached_read_tokens"], 0)
+        self.assertEqual(stats["output_tokens"], 62)
+        self.assertEqual(stats["rate_output_tokens"], 12)
+        self.assertEqual(stats["rate_elapsed_ms"], 2000)
+        self.assertEqual(stats["total_tokens"], 40)
+
     def test_metrics(self):
         from vibe_stock import diagnostics
 

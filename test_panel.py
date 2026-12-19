@@ -75,6 +75,63 @@ class Panel(unittest.TestCase):
         self.window["label"] = "API"
         self.assertIsNone(self.read()["remaining"])
 
+    def test_desktop_metrics(self):
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            self.skipTest("Node required for desktop rendering")
+        diag = load("diagnostics", "vibe_stock/diagnostics.py")
+        with patch.object(diag, "clock", side_effect=[0, 0.125, 1, 2]):
+            turn = diag.Turn("SECRET")
+            turn.event({"sessionUpdate": "usage_update", "used": 20, "size": 80})
+            turn.event(
+                {"sessionUpdate": "agent_message_chunk", "content": {"text": "x"}}
+            )
+            turn.usage({"outputTokens": 15, "cachedReadTokens": 0})
+            turn.finish(False)
+        self.assertTrue(self.panel.publish(diag.snapshot("SECRET"), self.home))
+        report = self.panel.report(self.home)
+        script = """
+        const source = require('fs').readFileSync(process.argv[1], 'utf8');
+        const report = JSON.parse(process.argv[2]);
+        const render = new Function('jsx', 'useReport',
+          source.slice(source.indexOf('const fields'), source.indexOf('export default')) +
+          'return Pane({});');
+        function rows() {
+          const pane = render((type, props)=>({type,...props}), ()=>({query:{}, report}));
+          return Object.fromEntries(pane.children.filter(x=>x.type==='div')
+            .map(x=>[x.children[0],x.children[1].children]));
+        }
+        const full = rows();
+        report.counts = {turns:1,usage_reports:1,cached_read_tokens:0,rate_elapsed_ms:0};
+        console.log(JSON.stringify([full, rows()]));
+        """
+        full, legacy = json.loads(
+            subprocess.check_output(
+                [
+                    "node",
+                    "-e",
+                    script,
+                    str(ROOT / "desktop/plugin.js"),
+                    json.dumps(report),
+                ]
+            )
+        )
+        self.assertEqual(full["Mean first event"], "125 ms")
+        self.assertEqual(full["Mean first answer"], "1000 ms")
+        self.assertEqual(full["Last context"], "20 / 80 tokens (25.0%)")
+        self.assertEqual(full["Output / turn time"], "7.5 tokens/s")
+        self.assertEqual(full["Cache read (tokens)"], 0)
+        self.assertEqual(full["Input"], "—")
+        for label in (
+            "Output / turn time",
+            "Cache read (tokens)",
+            "Last context",
+            "Mean first answer",
+        ):
+            self.assertEqual(legacy[label], "—")
+
     def test_latest_session_export(self):
         diag = load("diagnostics", "vibe_stock/diagnostics.py")
         turn = diag.Turn("SECRET")

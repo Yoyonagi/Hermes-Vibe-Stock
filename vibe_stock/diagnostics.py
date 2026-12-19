@@ -30,15 +30,28 @@ class Turn:
         self.key = _key(sid)
         self.start = clock()
         self.summary = None
+        self.context = None
         self.counts = Counter(
             turns=1,
             errors=0,
             hermes_compactions=0,
             acp_compactions=0,
             warm_hits=0,
+            first_events=0,
+            first_event_ms=0,
+            first_answers=0,
+            first_answer_ms=0,
             first_chunks=0,
             first_chunk_ms=0,
             usage_reports=0,
+            rate_output_tokens=0,
+            rate_elapsed_ms=0,
+            total_reports=0,
+            thought_reports=0,
+            input_reports=0,
+            output_reports=0,
+            cached_read_reports=0,
+            cached_write_reports=0,
             total_tokens=0,
             thought_tokens=0,
             input_tokens=0,
@@ -47,8 +60,18 @@ class Turn:
             cached_write_tokens=0,
         )
 
-    def event(self, event):
+    def event(self, event, *, visible=True):
+        """Measure ACP arrival, not UI render. Mark suppressed messages invisible."""
         kind = event.get("sessionUpdate")
+        if kind == "usage_update":
+            used, size = event.get("used"), event.get("size")
+            if (
+                type(used) is int
+                and 0 <= used < 2**53
+                and type(size) is int
+                and 0 < size < 2**53
+            ):
+                self.context = (used, size)
         # Count affected turns, not lifecycle packets. Even interrupted or
         # failed compaction leaves the native history unsafe to reuse.
         if kind in ("compaction_update", "compaction_summary_chunk") or (
@@ -61,13 +84,31 @@ class Turn:
             )
         ):
             self.counts["acp_compactions"] = 1
-        if (
-            not self.counts["first_chunks"]
+        content = event.get("content")
+        text = content.get("text") if isinstance(content, dict) else None
+        chunk = (
+            isinstance(text, str)
+            and text
             and kind in ("agent_message_chunk", "agent_thought_chunk")
-            and (event.get("content") or {}).get("text")
+        )
+        elapsed = None
+        for name, qualifies in (
+            ("event", isinstance(kind, str) and kind),
+            ("chunk", chunk),  # legacy: includes thoughts
+            (
+                "answer",
+                chunk and visible and kind == "agent_message_chunk" and text.strip(),
+            ),
         ):
-            self.counts["first_chunks"] = 1
-            self.counts["first_chunk_ms"] = round((clock() - self.start) * 1000)
+            if qualifies and not self.counts[f"first_{name}s"]:
+                if elapsed is None:
+                    elapsed = round((clock() - self.start) * 1000)
+                self.counts[f"first_{name}s"] = 1
+                self.counts[f"first_{name}_ms"] = elapsed
+
+    def discard_answer(self):
+        self.counts["first_answers"] = 0
+        self.counts["first_answer_ms"] = 0
 
     def usage(self, counts):
         # Only the final prompt response has per-request usage. usage_update
@@ -85,6 +126,7 @@ class Turn:
             value = counts.get(field)
             if type(value) is int and 0 <= value < 2**63:
                 self.counts[name] = value
+                self.counts[name.removesuffix("_tokens") + "_reports"] = 1
                 self.counts["usage_reports"] = 1
 
     def finish(self, failed):
@@ -92,6 +134,10 @@ class Turn:
             return
         self.counts["errors"] = int(failed)
         self.counts["latency_ms"] = round((clock() - self.start) * 1000)
+        # Whole-turn throughput, only where both measurements exist.
+        if self.counts["output_reports"] and self.counts["latency_ms"] > 0:
+            self.counts["rate_output_tokens"] = self.counts["output_tokens"]
+            self.counts["rate_elapsed_ms"] = self.counts["latency_ms"]
         with _lock:
             totals, previous = _sessions.get(self.key, (Counter(), None))
             # De-duplicate cold replays (TTL, model changes, ACP resets).
@@ -101,6 +147,8 @@ class Turn:
                 previous = marker
             _sessions[self.key] = totals, previous
             totals.update(self.counts)
+            if self.context is not None:
+                totals["context_used"], totals["context_size"] = self.context
             _sessions.move_to_end(self.key)
             while len(_sessions) > LIMIT:
                 _sessions.popitem(last=False)

@@ -2,6 +2,8 @@
 
 import os
 import runpy
+import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -35,6 +37,110 @@ class IsolationTests(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertFalse(second.exists())
         self.assertEqual(self.config.read_text(encoding="utf-8"), POLICY)
+
+    def crash(self):
+        code = """
+import os, runpy, sys
+from pathlib import Path
+ctx = runpy.run_path(sys.argv[1])["agent_doc"](Path(sys.argv[2]), "secret")
+print(ctx.__enter__()(), flush=True)
+os._exit(0)
+"""
+        folder = Path(
+            subprocess.check_output(
+                [sys.executable, "-B", "-c", code, str(MODULE), str(self.profile)],
+                text=True,
+                timeout=15,
+            ).strip()
+        )
+        agent = folder / ".vibe/agents/hermes-stock.toml"
+        name = tomllib.loads(agent.read_text())["system_prompt_id"]
+        prompt = self.profile / "prompts" / (name + ".md")
+        self.assertEqual(prompt.read_bytes(), b"secret")
+        return folder, prompt
+
+    def test_recover_crash_without_touching_live_or_unowned_files(self):
+        folder, prompt = self.crash()
+        other = prompt.with_name("hermes-example.md")
+        other.touch()
+        unrelated = self.root / "acp-example"
+        unrelated.mkdir()
+        doc = runpy.run_path(str(MODULE))["agent_doc"]
+        with doc(self.profile, "first") as first, doc(self.profile, "second"):
+            self.assertTrue(first().is_dir())
+            self.assertFalse(prompt.exists())
+            self.assertFalse(folder.exists())
+            self.assertTrue(other.is_file())
+            self.assertTrue(unrelated.is_dir())
+
+    def test_setup_failure_leaves_no_lease_or_root(self):
+        self.config.write_text("enabled_tools = []")
+        with (
+            self.assertRaises(RuntimeError),
+            runpy.run_path(str(MODULE))["agent_doc"](self.profile, "secret"),
+        ):
+            self.fail("Unsafe policy accepted")
+        self.assertEqual(list(self.root.iterdir()), [self.profile])
+        self.assertFalse(list(self.profile.glob("*.lease")))
+
+    def test_unverifiable_crash_is_not_cleaned(self):
+        folder, prompt = self.crash()
+        agent = folder / ".vibe/agents/hermes-stock.toml"
+        agent.write_bytes(b"not ours")
+        with runpy.run_path(str(MODULE))["agent_doc"](self.profile, "next"):
+            self.assertEqual(agent.read_bytes(), b"not ours")
+            self.assertEqual(prompt.read_bytes(), b"secret")
+
+    def test_cleanup_can_resume_after_prompt_unlink(self):
+        folder, prompt = self.crash()
+        prompt.unlink()
+        with runpy.run_path(str(MODULE))["agent_doc"](self.profile, "next"):
+            self.assertFalse(folder.exists())
+
+    def test_workspace_recovery_skips_unknown_locks(self):
+        folder, prompt = self.crash()
+        with (
+            patch.dict(self.workspace.__wrapped__.__globals__, _lock=self.deny_lock),
+            self.workspace(self.profile),
+        ):
+            self.assertTrue(folder.exists())
+            self.assertTrue(prompt.exists())
+        with self.workspace(self.profile):
+            self.assertFalse(folder.exists())
+            self.assertFalse(prompt.exists())
+
+    def test_workspace_recovery_skips_replaced_prompts(self):
+        other_folder, other_prompt = self.crash()
+        other_prompt.rename(other_prompt.with_suffix(".saved"))
+        other_prompt.write_bytes(b"replacement")
+        with self.workspace(self.profile):
+            self.assertTrue(other_folder.exists())
+            self.assertEqual(other_prompt.read_bytes(), b"replacement")
+
+    @staticmethod
+    def deny_lock(stream):
+        raise PermissionError("unknown lock status")
+
+    def test_private_instructions(self):
+        api = runpy.run_path(str(MODULE))
+        self.assertIn("agent_doc", api)
+        with api["agent_doc"](self.profile, "Bonjour") as check:
+            folder = check()
+            agent = folder / ".vibe/agents/hermes-stock.toml"
+            self.assertTrue(agent.exists())
+            name = tomllib.loads(agent.read_text())["system_prompt_id"]
+            prompt = self.profile / "prompts" / (name + ".md")
+            self.assertEqual(prompt.read_bytes(), b"Bonjour")
+            self.addCleanup(lambda: self.assertFalse(prompt.exists()))
+            other = folder / ".vibe/config.toml"
+            other.touch()
+            with self.assertRaises(RuntimeError):
+                check()
+            other.unlink()
+            prompt.write_bytes(b"changed")
+            with self.assertRaises(RuntimeError):
+                check()
+        self.assertFalse(folder.exists())
 
     def test_require_exact_profile_policy(self):
         for bad in (

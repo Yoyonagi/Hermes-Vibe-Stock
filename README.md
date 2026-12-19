@@ -71,13 +71,27 @@ sessions on 18 Dec 2026 charged only the Vibe pool; API stayed 0. This is an
 observed routing result, not a guarantee of future billing classification.
 Check both PAYG flags and never enable API key fallback for this plugin.
 
-## Operation (0.5.0)
+## Operation (0.7.0)
+
+- Leading Hermes system/developer instructions become a native Vibe custom
+  agent prompt (`system_prompt_id`). A private ACP additional directory holds
+  only a generated `.vibe/agents/hermes-stock.toml` pointing at a unique file
+  under the isolated profile’s `prompts/`. The working directory stays empty.
+  The bridge checks both before each prompt and removes them on lease close.
+  The next workspace open checks OS-backed leases and reclaims abandoned
+  prompts and agent roots only when identity and contents can be verified.
+  Unmarked older files and ambiguous or still-locked leases are left alone.
+  Stock Vibe may also retain instructions in its own session logs.
+- Built-in profile and memory sections travel as separate embedded ACP resources,
+  as do cold history and tool results. Ordinary chat text goes directly to ACP;
+  leading slash commands are quoted rather than executed by Vibe. No changes
+  to the source memory files, Vibe runtime, or standalone client are needed.
 
 - Bounded ACP sessions: up to 3 idle processes, 120 s idle TTL, 25 turns per
   lease. An exact transcript/workspace/model/tool/effort match reuses an idle
   session; dead, edited, compacted or mismatched history starts fresh. Normal
   cold starts replay Hermes history, including images.
-- Optional cross-process resume (`HERMES_VIBE_STOCK_RESUME=1`): stores only
+- Cross-process resume (disable with `HERMES_VIBE_STOCK_RESUME=0`): stores only
   hashed scope/transcript metadata and the opaque stock ACP session ID in the
   private Hermes home, with one-shot claims and 24 h/64-row/25-turn limits.
   Any setup or validation failure falls back to a fresh session before the
@@ -104,8 +118,9 @@ Check both PAYG flags and never enable API key fallback for this plugin.
   model for a bounded retry delay (30 s for 429, 10 s for transient outage, or
   structured retry hint). No raw RPC body is echoed; no automatic replay of a
   partially completed prompt.
-- Each turn records numeric process-local metrics (latency, first-chunk time,
-  token/cache totals, compaction and errors). `hermes vibe-panel` exposes the
+- Each turn records first event and visible answer arrival separately, context
+  occupancy, reported token/cache totals, compaction and errors. Output rate
+  includes setup and reasoning, not just decoding. `hermes vibe-panel` exposes the
   latest snapshot plus read-only Vibe allowance freshness/low-threshold state.
   The optional Desktop pane is installed from `desktop/plugin.js` into
   `desktop-plugins/vibe-panel`; reload Desktop plugins from Ctrl+K to load it.
@@ -114,11 +129,15 @@ Check both PAYG flags and never enable API key fallback for this plugin.
   and `vibe_stock/panel.py` into the plugin directory as `__init__.py`,
   `plugin.yaml` and `panel.py`, enable it as `vibe-panel`, copy
   `desktop/plugin.js` to `desktop-plugins/vibe-panel/plugin.js`, then reload.
-- Prewarm is opt-in (`HERMES_VIBE_PREWARM=1`): starts at most one windowless
+- Prewarm (disable with `HERMES_VIBE_PREWARM=0`): starts at most one windowless
   spare on client creation, idle-expires after 30 s and sends no dummy prompt.
-  In three trials each with six seconds of lead time, interval from `connect`
-  to `session/new` was median 4.581 s cold vs 1.184 s prepared. Not a
-  time-to-first-token or billing benchmark.
+  Only interpreter startup overlaps client setup. The trade-off is an extra
+  process if the selected client is never used. See [measurements](BENCHMARK.md).
+- The host's character counts separate multiline memory entries from subsequent
+  instructions. Legacy blocks without trustworthy lengths stay contextual data.
+  Cold history uses compact JSON and one attachment per identical image URL;
+  native matches send the new turn without re-encoding prior images. ACP can
+  resume its own sessions, not import arbitrary Hermes role arrays.
 
 ## Verification
 

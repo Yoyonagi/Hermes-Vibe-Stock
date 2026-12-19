@@ -1,0 +1,203 @@
+"""Run with Hermes Python -P, PYTHONPATH=<Hermes root>;<provider checkout>.
+Default: local synthetic replay. --startup: official ACP session without prompts.
+--live: one subscription prompt; --follow: additional prompt on saved session.
+Never print transcripts, responses, raw errors or session IDs.
+"""
+
+import argparse
+import base64
+import json
+import statistics
+import time
+from pathlib import Path
+
+from vibe_stock import bridge as b
+from vibe_stock import profile
+
+clock = time.perf_counter
+
+
+def fixture(vision=False):
+    messages = [{"role": "system", "content": "Answer briefly."}]
+    for i in range(50):
+        messages.extend(
+            [
+                {"role": "user", "content": f"Question {i}?"},
+                {"role": "assistant", "content": f"Answer {i}."},
+            ]
+        )
+    if vision:
+        data = base64.b64encode(bytes(range(256)) * 1024).decode()
+        image = {"type": "image_url", "image_url": "data:image/png;base64," + data}
+        messages.append({"role": "user", "content": [image, image, image]})
+    else:
+        messages.append({"role": "user", "content": "Summarize."})
+    return messages
+
+
+def replay(vision, n):
+    messages = fixture(vision)
+    samples = []
+    for _ in range(n + 1):
+        t = clock()
+        _, blocks = b.prepare(messages)
+        samples.append((clock() - t) * 1000)
+    return {
+        "prepare_ms": statistics.median(samples[1:]),
+        "block_bytes": len(
+            json.dumps(blocks, ensure_ascii=False, separators=(",", ":")).encode()
+        ),
+        "images": sum(x["type"] == "image" for x in blocks),
+    }
+
+
+def handshake(lead):
+    start = clock()
+    client = profile.create_client(acp_cwd=None)
+    client.instructions = "Synthetic ACP startup measurement."
+    if lead:
+        time.sleep(max(0, lead - (clock() - start)))
+    ready = clock()
+    with client.connect(45) as (session, _, __):
+        elapsed = clock() - ready
+        assert session["modes"]["currentModeId"] == "ask"
+        return {
+            "lead_s": ready - start,
+            "connect_s": elapsed,
+            "total_s": clock() - start,
+        }
+
+
+def live(args):
+    from uuid import UUID, uuid4
+
+    from gateway.session_context import _SESSION_ID
+
+    sid = "vibe-bench-" + str(UUID(args.ticket) if args.ticket else uuid4())
+    token = _SESSION_ID.set(sid)
+    sep = "═" * 46
+    fact = "Favorite color: indigo."
+    system = f"Always begin with Captain. Answer in English.\n\n{sep}\nUSER PROFILE (who the user is) [1% — {len(fact)}/8,000 chars]\n{sep}\n{fact}\n\nUse one short line."
+    messages = [
+        {"role": "system", "content": system},
+        {
+            "role": "user",
+            "content": "What is my favorite color? Reply exactly as two words: title then color.",
+        },
+    ]
+    if args.follow:
+        messages.extend(
+            [
+                {"role": "assistant", "content": "Captain indigo"},
+                {"role": "user", "content": "Repeat your last answer exactly."},
+            ]
+        )
+    tools = []
+    if args.tool:
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_fixture",
+                    "description": "Read the synthetic fixture by number.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"number": {"type": "integer"}},
+                        "required": ["number"],
+                    },
+                },
+            }
+        ]
+        messages[-1]["content"] = (
+            "Call read_fixture once for number 42. Do not invent a result."
+        )
+    answer = []
+    first = None
+    thought = None
+    usage = {}
+    tool_ok = None
+    client = profile.create_client(acp_cwd=None)
+    if args.lead:
+        time.sleep(args.lead)
+    t = clock()
+    try:
+        for event in client.events(
+            args.model,
+            messages,
+            "low",
+            90,
+            tools,
+            "required" if tools else None,
+            stream_tool_text=True,
+        ):
+            kind = event["sessionUpdate"]
+            content = event.get("content")
+            text = content.get("text", "") if isinstance(content, dict) else ""
+            if kind == "agent_message_chunk" and text and not tools:
+                first = first or clock() - t
+                answer.append(text)
+            if kind == "agent_thought_chunk" and text:
+                thought = thought or clock() - t
+            if kind == "done":
+                usage = event["result"].get("usage") or {}
+                calls = event["handoff"]
+                if tools:
+                    tool_ok = (
+                        len(calls) == 1
+                        and calls[0].function.name == "read_fixture"
+                        and json.loads(calls[0].function.arguments) == {"number": 42}
+                    )
+        elapsed = clock() - t
+        text = "".join(answer).strip()
+        counts = b.diagnostics.snapshot(sid)
+        return {
+            "answer_s": first,
+            "thought_s": thought,
+            "total_s": elapsed,
+            "title": text.startswith("Captain") if not tools else None,
+            "memory": "indigo" in text.lower() if not tools else None,
+            "exact": text == "Captain indigo",
+            "tool_call": tool_ok,
+            "tokens_per_total_s": usage["outputTokens"] / elapsed
+            if "outputTokens" in usage
+            else None,
+            "usage": {
+                k: usage.get(k)
+                for k in ("cachedReadTokens", "inputTokens", "outputTokens")
+            },
+            "warm_hits": counts.get("warm_hits"),
+        }
+    finally:
+        b.warm.drain()
+        _SESSION_ID.reset(token)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--startup", action="store_true")
+    modes.add_argument("--live", action="store_true")
+    p.add_argument("--lead", type=float, default=0)
+    p.add_argument("--model", default="mistral-5-0-flash")
+    p.add_argument("--ticket")
+    p.add_argument("--follow", action="store_true")
+    p.add_argument("--tool", action="store_true")
+    args = p.parse_args()
+    if args.follow and (not args.ticket or args.tool):
+        p.error("follow requires a matching --ticket and no --tool")
+    if args.live:
+        result = live(args)
+    elif args.startup:
+        result = handshake(args.lead)
+    else:
+        result = {"text": replay(False, 31), "duplicates": replay(True, 31)}
+    result["version"] = next(
+        x.split(":")[1].strip()
+        for x in Path(b.__file__).with_name("plugin.yaml").read_text().splitlines()
+        if x.startswith("version:")
+    )
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

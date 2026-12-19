@@ -1,6 +1,7 @@
 *
 !.gitignore
 !README.md
+!BENCHMARK.md
 !CHANGELOG.md
 !CHAT_INSTALL.md
 !HANDOFF.md
