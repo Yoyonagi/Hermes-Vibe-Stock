@@ -1,5 +1,6 @@
 """Per-turn Streamable HTTP MCP. Queue requests only; execution stays in Hermes."""
 
+import hashlib
 import json
 import re
 import secrets
@@ -34,18 +35,70 @@ def _invalid_constant(value):
     raise ValueError("Non-finite JSON number")
 
 
+# Retain fingerprints only, never schemas, descriptions or per-turn validators.
+_checked = {}
+_check_lock = threading.Lock()
+
+
+def _snapshot(schema):
+    encoded = json.dumps(schema, allow_nan=False, sort_keys=True).encode()
+    snapshot = json.loads(encoded)
+    if snapshot != schema:
+        raise ValueError("Not a JSON schema object")
+    key = hashlib.sha256(encoded).digest()
+    with _check_lock:
+        if key in _checked:
+            return snapshot
+    Draft202012Validator.check_schema(snapshot)
+    with _check_lock:
+        if len(_checked) >= 512:
+            _checked.pop(next(iter(_checked)))
+        _checked[key] = None
+    return snapshot
+
+
+def _read_failed(message):
+    if message.get("is_error"):
+        return True
+    body = message["content"]
+    if not body.lstrip().startswith("{"):
+        return False
+    try:
+        envelope = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(envelope, dict) and bool(envelope.get("error"))
+
+
+class PendingRead:
+    def __init__(self, call_id):
+        self.call_id = call_id
+        self.ready = threading.Event()
+        self.full = threading.Event()
+        self.results = {}
+
+
 class Handoff:
+    batch_window = 0.075
+
     def __init__(self, tools):
         self.specs = {}
         self._validators = {}
+        seen_names = set()
         for spec in tool_specs_from_openai_tools(tools):
             name, schema = spec["name"], spec["parameters"]
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
                 continue
+            if name in seen_names:
+                # Ambiguous target: never let ordering choose a weaker schema.
+                self.specs.pop(name, None)
+                self._validators.pop(name, None)
+                continue
+            seen_names.add(name)
             if not isinstance(schema, dict):
                 continue
             try:
-                Draft202012Validator.check_schema(schema)
+                schema = _snapshot(schema)
                 # An empty registry prevents remote reference lookups.
                 validator = Draft202012Validator(schema, registry=Registry())
             except Exception:  # noqa: BLE001, S112 - skip unsupported external schemas
@@ -61,11 +114,15 @@ class Handoff:
             self._validators[name] = validator
         self.servers = []
         self.lock = threading.Lock()
+        self.pending = self.park_notify = None
 
         self.begin()
 
     def begin(self):
         with self.lock:
+            if self.pending is not None:
+                raise RuntimeError("Pending read not resolved")
+            self.park_notify = None
             self._turn = object()
             self.calls = []
             self.seen = set()
@@ -74,7 +131,7 @@ class Handoff:
 
     def end(self):
         with self.lock:
-            if not self.active:
+            if not self.active and self.pending is None:
                 return []
             self.active = False
             return list(self.calls)
@@ -90,7 +147,7 @@ class Handoff:
                 if v in ("2025-03-26", "2025-06-18", "2025-11-25")
                 else "2025-11-25",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hermes", "version": "0.7.0"},
+                "serverInfo": {"name": "hermes", "version": "0.14.0"},
                 "instructions": "These functions request execution by Hermes. Batch up to four independent read-only lookups. Other actions must be requested alone. Then stop.",
             }
         if method == "ping":
@@ -99,12 +156,78 @@ class Handoff:
             return {"tools": list(self.specs.values())}
         if method != "tools/call":
             return None
+        pending = None
         with self.lock:
             error = self._queue(params) if turn is self._turn else "Expired turn. Stop."
+            if not error and self.park_notify and self.calls[-1].function.name in READS:
+                call_id = self.calls[-1].id
+                first = self.pending is None
+                if first:
+                    self.pending = PendingRead(call_id)
+                pending = self.pending
+                if len(self.calls) == 4:
+                    pending.full.set()
+        if pending:
+            if first:
+                # Coalesce simultaneous HTTP requests without holding the queue lock.
+                pending.full.wait(self.batch_window)
+                with self.lock:
+                    if self.pending is pending:
+                        self.active = False
+                        self.park_notify(pending)
+            pending.ready.wait(20)
+            with self.lock:
+                if self.pending is pending:
+                    self.pending = None
+                    pending.ready.set()
+                if call_id in pending.results:
+                    return pending.results[call_id]
+            error = "Hermes read cancelled or expired. Stop."
+
         text = error or (
             "Request queued for Hermes approval and execution. End this turn now; no further actions."
         )
         return {"isError": bool(error), "content": [{"type": "text", "text": text}]}
+
+    def deliver(self, token, messages):
+        if isinstance(messages, dict):
+            messages = [messages]
+        with self.lock:
+            if token is None or token is not self.pending or self.active:
+                raise ValueError("Invalid or expired read batch")
+            expected = {call.id for call in self.calls}
+            results = {}
+            for message in messages:
+                call_id = message.get("tool_call_id")
+                if (
+                    message.get("role") != "tool"
+                    or not isinstance(call_id, str)
+                    or call_id not in expected
+                    or call_id in results
+                    or not isinstance(message.get("content"), str)
+                ):
+                    raise ValueError("Invalid read result")
+                results[call_id] = {
+                    "isError": _read_failed(message),
+                    "content": [{"type": "text", "text": message["content"]}],
+                }
+            if len(results) != len(self.calls):
+                raise ValueError("Incomplete read batch")
+            token.results = results
+            # Continue this ACP prompt atomically, retaining its duplicate filter.
+            self.pending = self.park_notify = None
+            self._turn = object()
+            self.calls = []
+            self.active = True
+            token.ready.set()
+
+    def abort(self):
+        with self.lock:
+            self.active = False
+            if self.pending is not None:
+                self.pending.full.set()
+                self.pending.ready.set()
+                self.pending = None
 
     def _queue(self, params):
         if not self.active or self._failed:
@@ -235,6 +358,7 @@ class Handoff:
         return self
 
     def __exit__(self, *args):
+        self.abort()
         if self.servers:
             self.http.shutdown()
             self.http.server_close()

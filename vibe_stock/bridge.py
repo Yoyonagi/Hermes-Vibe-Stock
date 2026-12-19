@@ -21,6 +21,7 @@ from agent.acp_openai_bridge import (
 
 from . import diagnostics, panel, resume, warm
 from .capabilities import model_capabilities, select_effort
+from .handoff import PendingRead
 from .isolation import agent_doc, check_workspace, isolated_workspace
 
 
@@ -106,6 +107,26 @@ def _split_host(text, attach):
     return "".join(host)
 
 
+def _embedded_image(item):
+    if item["type"] == "image":
+        source = item.get("source", item)
+        if not isinstance(source, dict) or (
+            "source" in item and source.get("type") != "base64"
+        ):
+            raise ValueError("Vibe requires an embedded base64 image")
+        mime = source.get("media_type", source.get("mimeType"))
+        data = source.get("data")
+        if not isinstance(mime, str) or not isinstance(data, str):
+            raise ValueError("Malformed embedded image")
+        return f"data:{mime};base64,{data}"
+    url = item.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if not isinstance(url, str) or not url:
+        raise ValueError("Missing embedded image URL")
+    return url
+
+
 def prepare(
     messages,
     tools=None,
@@ -159,6 +180,8 @@ def prepare(
                 "Hermes functions are under tools.mcp_hermes, not built-in Vibe commands. "
                 "When functions are deferred, use search_tool_functions for the exact name and schema, "
                 "then run_typescript to call the matching tools.mcp_hermes function and return its result. "
+                "These two steps are transport for the requested Hermes function, not additional Hermes actions. "
+                "Use them only for the authorized call, never if explicitly forbidden. "
                 "Respect approval decisions. Queued means pending, not completed. "
                 "When history.json supplies tool results, use them instead of calling again. "
                 "Requested functions: " + ", ".join(names)
@@ -191,11 +214,10 @@ def prepare(
                 if isinstance(item, dict) and item.get("type") in (
                     "image_url",
                     "input_image",
+                    "image",
                 ):
-                    url = item.get("image_url", "")
-                    if isinstance(url, dict):
-                        url = url.get("url", "")
-                    if isinstance(url, str) and url in image_ids:
+                    url = _embedded_image(item)
+                    if url in image_ids:
                         parts.append(f"[attachment {image_ids[url]}]")
                         continue
                     hit = re.fullmatch(
@@ -240,16 +262,86 @@ def blocks(messages, tools=None, choice=None):
     return prepare(messages, tools, choice)[1]
 
 
-def permission(params, approve):
-    call = params.get("toolCall") or {}
-    for option in params.get("options", []):
+class ApprovalContext:
+    """Resolve stock ACP ID-only requests within one prompt, never across sessions."""
+
+    fields = ("title", "kind", "rawInput", "locations")
+
+    def __init__(self):
+        self.calls = {}
+
+    def observe(self, update):
+        kind = update.get("sessionUpdate")
+        key = update.get("toolCallId")
         if (
-            option.get("kind") == "allow_once"
-            and option.get("optionId")
-            and approve("vibe-stock", json.dumps(call, ensure_ascii=False))
+            kind not in ("tool_call", "tool_call_update")
+            or not isinstance(key, str)
+            or not key
         ):
-            return {"outcome": "selected", "optionId": option["optionId"]}
-    return {"outcome": "cancelled"}
+            return
+        if update.get("status") in ("completed", "failed", "cancelled") or (
+            kind == "tool_call" and key in self.calls
+        ):
+            self.calls[key] = None
+            return
+        if kind == "tool_call":
+            self.calls[key] = {}
+        current = self.calls.get(key)
+        if current is not None:
+            current.update(
+                {k: update[k] for k in self.fields if update.get(k) is not None}
+            )
+
+    def decide(self, params, approve, cancelled):
+        deny = {"outcome": "cancelled"}
+        call = params.get("toolCall")
+        key = call.get("toolCallId") if isinstance(call, dict) else None
+        if not isinstance(key, str) or not key.strip():
+            return deny
+        saved = self.calls.get(key, {})
+        self.calls[key] = None
+        if saved is None:
+            return deny
+        details = {k: call[k] for k in self.fields if call.get(k) is not None}
+        if any(saved[k] != details[k] for k in saved.keys() & details.keys()):
+            return deny
+        merged = {**saved, **details, "toolCallId": key}
+        title = merged.get("title", "")
+        raw = merged.get("rawInput", {})
+        if not isinstance(title, str) or not isinstance(raw, dict):
+            return deny
+        if not title.strip() and not raw:
+            return deny
+        return permission(dict(params, toolCall=merged), approve, cancelled=cancelled)
+
+
+def permission(params, approve, *, cancelled=None):
+    deny = {"outcome": "cancelled"}
+    if not isinstance(params, dict) or (cancelled is not None and cancelled.is_set()):
+        return deny
+    call, choices = params.get("toolCall"), params.get("options")
+    if not isinstance(call, dict) or not call or not isinstance(choices, list):
+        return deny
+    seen = set()
+    once = []
+    for choice in choices:
+        if not isinstance(choice, dict):
+            return deny
+        key = choice.get("optionId")
+        if not isinstance(key, str) or not key.strip() or key in seen:
+            return deny
+        seen.add(key)
+        if choice.get("kind") == "allow_once":
+            once.append(key)
+    if len(once) != 1:
+        return deny
+    try:
+        approved = approve("vibe-stock", json.dumps(call, ensure_ascii=False))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return deny
+    if approved is not True or (cancelled is not None and cancelled.is_set()):
+        return deny
+    return {"outcome": "selected", "optionId": once[0]}
 
 
 def ask(name, description):
@@ -491,6 +583,7 @@ class Client(ACPClient):
             owners = tuple(self.owners)
         for owner in owners:
             owner.cancel()
+        warm.abort_parked(self)
         super().close()
 
     def cancel(self):
@@ -500,6 +593,7 @@ class Client(ACPClient):
             self.cancelled.set()
             for owner in self.owners:
                 owner.cancel()
+        warm.abort_parked(self)
         if self.notify:
             with suppress(OSError, ValueError):
                 self.notify()
@@ -535,7 +629,16 @@ class Client(ACPClient):
         with self._active_process_lock:
             self.proc = proc
             self._active_processes.add(proc)
-        inbox = queue.SimpleQueue()
+
+        def validate_read():
+            check_workspace(profile, cwd)
+            if guard:
+                guard()
+            if self.cancelled.is_set() or proc.poll() is not None:
+                raise InterruptedError("Vibe read interrupted")
+
+        self.validate_read = validate_read
+        inbox = self.inbox = queue.SimpleQueue()
 
         def read():
             try:
@@ -556,6 +659,7 @@ class Client(ACPClient):
 
         def rpc(method, **params):
             nonlocal seq, deadline
+            approvals = ApprovalContext()
             if method in ("session/new", "session/resume", "session/prompt"):
                 check_workspace(profile, cwd)
                 if guard:
@@ -571,6 +675,10 @@ class Client(ACPClient):
                     packet = inbox.get(timeout=max(0, deadline - time.monotonic()))
                 except queue.Empty:
                     raise TimeoutError("Vibe timed out in " + method) from None
+                if isinstance(packet, PendingRead):
+                    yield packet
+                    deadline = time.monotonic() + getattr(self, "turn_timeout", timeout)
+                    continue
                 if packet is None:
                     raise RuntimeError("Vibe stopped in " + method)
                 name = packet.get("method")
@@ -579,13 +687,17 @@ class Client(ACPClient):
                         method != "session/prompt"
                         or packet["params"].get("sessionId") == params["sessionId"]
                     ):
-                        yield packet["params"]["update"]
+                        update = packet["params"]["update"]
+                        approvals.observe(update)
+                        yield update
                 elif name and "id" in packet:
                     if name == "session/request_permission":
                         send(
                             id=packet["id"],
                             result={
-                                "outcome": permission(packet["params"], ask)
+                                "outcome": approvals.decide(
+                                    packet["params"], ask, cancelled=self.cancelled
+                                )
                                 if method == "session/prompt"
                                 and packet["params"].get("sessionId")
                                 == params["sessionId"]
@@ -624,7 +736,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities={"session": {"compaction": {}}},
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.7.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.14.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(
@@ -670,6 +782,16 @@ class Client(ACPClient):
             tools,
             choice,
         )
+        park = bool(
+            key
+            and tools
+            and choice in (None, "auto")
+            and os.environ.get("HERMES_VIBE_PARK_READS") == "1"
+        )
+        if park:
+            key = warm.digest([key.hex(), "park-read-v1"])
+            if store:
+                store = resume.Store(store.directory, key)
         try:
             with warm.lease(key, messages, sid=sid, store=store) as (item, tail):
                 if not tail:
@@ -687,6 +809,8 @@ class Client(ACPClient):
                             model=model,
                             instructions_only=bool(item.claim),
                         )
+                        if prompt:
+                            check_images(model, prompt)
                         tail = item.start(self, tools, timeout, model, effort, select)
                         if not tail and not prompt:
                             _, prompt = prepare(messages, tools, choice, model=model)
@@ -705,19 +829,37 @@ class Client(ACPClient):
                         effort,
                     )
                     h = item.h
-                    h.begin()
                     parts = []
-                    it = item.rpc(
-                        "session/prompt",
-                        sessionId=item.session["sessionId"],
-                        prompt=prompt,
-                    )
+                    if park and item.parked is not None:
+                        it, pending = item.parked
+                        item.owner.validate_read()
+                        h.deliver(pending, tail)
+                        item.metrics.counts["delivered_reads"] = len(tail)
+                        item.park_host = None
+                        item.parked = None
+                    else:
+                        h.begin()
+                        if park and item.turns < 25:
+                            h.park_notify = item.owner.inbox.put
+                        it = item.rpc(
+                            "session/prompt",
+                            sessionId=item.session["sessionId"],
+                            prompt=prompt,
+                        )
                     while True:
                         try:
                             event = next(it)
                         except StopIteration as end:
                             result = end.value
                             item.metrics.usage(result.get("usage"))
+                            break
+                        if isinstance(event, PendingRead):
+                            if not park or h.pending is not event:
+                                raise RuntimeError("Expired MCP read")
+                            item.metrics.counts["parked_batches"] = 1
+                            item.park_host = self
+                            item.parked = (it, event)
+                            result = {"stopReason": "hermes_pending_read"}
                             break
                         queued = bool(h.calls)
                         item.metrics.event(
@@ -741,9 +883,11 @@ class Client(ACPClient):
                         # Buffered tool turns discard any preamble as well.
                         item.metrics.discard_answer()
                     stop = result.get("stopReason")
-                    if stop not in ("end_turn", "max_tokens"):
+                    if stop not in ("end_turn", "max_tokens") and item.parked is None:
                         raise RuntimeError("Vibe stopped: " + str(stop))
-                    if stop == "end_turn" and (parts or calls):
+                    if (stop == "end_turn" or park and item.parked is not None) and (
+                        parts or calls
+                    ):
                         visible = (
                             "".join(parts) if not calls or stream_tool_text else ""
                         )
@@ -839,6 +983,10 @@ def select(session, call, model, effort):
     set_value("model", model)
     levels = values(opts.get("thinking", {}))
     target = select_effort(effort, levels)
+    if target is None and effort in ("none", "off"):
+        raise ValueError(
+            f"Vibe does not offer reasoning off for {model}; refresh the picker"
+        )
     if target is not None:
         set_value("thinking", target)
     if opts["mode"]["currentValue"] != "ask" or opts["model"]["currentValue"] != model:

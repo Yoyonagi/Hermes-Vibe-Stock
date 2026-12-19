@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from typing import Any
 
 from .diagnostics import Turn
 from .handoff import Handoff
@@ -60,7 +61,7 @@ def checkpoint(messages, text, calls):
     )
 
 
-def delta(mark, messages):
+def delta(mark, messages, *, parked=False):
     n, prefix, answer, ids, signatures = mark
     if len(messages) < n + 2 or digest(messages[:n]) != prefix:
         return None
@@ -73,12 +74,26 @@ def delta(mark, messages):
             text = ""
         if not isinstance(text, str) or digest(text) != answer:
             return None
-        if digest([c.get("id") for c in msg.get("tool_calls") or []]) != ids:
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list) or not all(
+            isinstance(c, dict) and isinstance(c.get("function"), dict) for c in calls
+        ):
+            return None
+        if digest([c.get("id") for c in calls]) != ids:
             return None
         funcs = [c.get("function") or {} for c in msg["tool_calls"]]
         if digest([(f.get("name"), f.get("arguments")) for f in funcs]) != signatures:
             return None
-        if digest([x.get("tool_call_id") for x in messages[n + 1 :]]) != ids:
+        received = [x.get("tool_call_id") for x in messages[n + 1 :]]
+        if parked:
+            if any(not isinstance(x.get("content"), str) for x in messages[n + 1 :]):
+                return None
+            expected = [c["id"] for c in calls]
+            if not all(isinstance(i, str) for i in received) or sorted(
+                received
+            ) != sorted(expected):
+                return None
+        elif digest(received) != ids:
             return None
         if any(x.get("role") != "tool" for x in messages[n + 1 :]):
             return None
@@ -98,12 +113,22 @@ def delta(mark, messages):
 
 
 class Lease:
+    owner: Any
+    metrics: Turn
+    timer: threading.Timer
+    park_host: Any = None
+    session_tag: bytes | None = None
+    has_summary: bool = False
+    last_context: tuple[int, int] | None = None
+    until: float = 0.0
+
     def __init__(self):
         self.stack = ExitStack()
         self.mark = None
         self.turns = 0
         self.store = None
         self.claim = None
+        self.parked = None
 
     def start(self, client, tools, timeout, model, effort, select):
         claim, self.claim = self.claim, None
@@ -133,12 +158,16 @@ class Lease:
         select(self.session, call, model, effort)
 
     def close(self):
+        if self.parked is not None:
+            self.owner.cancel()
+            self.h.abort()
+            self.parked = None
         self.stack.close()
 
     def retire(self):
         # Publish only after a completed idle child's clean shutdown.
         store, self.store = self.store, None
-        healthy = store and self.owner.proc.poll() is None
+        healthy = self.parked is None and store and self.owner.proc.poll() is None
         self.close()
         if (
             healthy
@@ -154,12 +183,33 @@ TTL = 120
 LIMIT = 3
 
 
+def needs_spare():
+    sid = session_id()
+    tag = digest(sid) if sid else None
+    with lock:
+        return not any(
+            (tag is None or item.session_tag == tag)
+            and item.until > time.monotonic()
+            and item.owner.proc.poll() is None
+            for item in idle.values()
+        )
+
+
 def expire(key, item, generation):
     with lock:
         if idle.get(key) is not item or item.turns != generation:
             return
         idle.pop(key)
     item.retire()
+
+
+def abort_parked(host):
+    with lock:
+        keys = [k for k, item in idle.items() if item.park_host is host]
+        items = [idle.pop(k) for k in keys]
+    for item in items:
+        item.timer.cancel()
+        item.close()
 
 
 def drain():
@@ -177,29 +227,43 @@ atexit.register(drain)
 @contextmanager
 def lease(key, messages, *, sid=None, store=None):
     metrics = Turn(sid)
+    tag = digest(sid) if sid else None
     with lock:
         item = idle.pop(key, None)
+        # A new model, toolset or effort cannot receive results for the old
+        # prompt. Release only idle waiters belonging to this conversation.
+        stale = [
+            k
+            for k, other in idle.items()
+            if tag and other.parked is not None and other.session_tag == tag
+        ]
+        abandoned = [idle.pop(k) for k in stale]
+    for other in abandoned:
+        other.timer.cancel()
+        other.close()
     tail = None
     if item:
         item.timer.cancel()
         if (
             time.monotonic() < item.until
-            and item.turns < 25
+            and item.turns <= 25
             and item.owner.proc.poll() is None
         ):
-            tail = delta(item.mark, messages)
+            tail = delta(item.mark, messages, parked=item.parked is not None)
         if not tail:
             item.close()
             item = None
     if not item:
         item = Lease()
         metrics.summary = summary_marker(messages)
+        item.has_summary = metrics.summary is not None
         if store and key:
             item.claim = store.claim(messages)
     item.mark = None
-    item.store = (
-        store if store and store.key == key and summary_marker(messages) is None else None
-    )
+    item.store = store if store and store.key == key and not item.has_summary else None
+    item.session_tag = tag
+    if item.parked is not None:
+        metrics.prior_prompt_ms = item.metrics.counts["latency_ms"]
     item.metrics = metrics
     metrics.counts["warm_hits"] = int(bool(tail))
     try:
@@ -208,25 +272,53 @@ def lease(key, messages, *, sid=None, store=None):
         metrics.finish(True)
         item.close()
         raise
+    # Stock ACP can shrink active history without a compaction event.
+    # Report material drops separately; Vibe owns its working context.
+    if metrics.context and not metrics.counts["acp_compactions"]:
+        used, size = metrics.context
+        previous = item.last_context
+        prior = previous[0] if previous and previous[1] == size else 0
+        reported = metrics.counts["input_tokens"]
+        baseline = max(prior, reported if reported >= size else 0)
+        if baseline - used >= max(8192, baseline // 4):
+            metrics.counts["context_drops"] = 1
+    if metrics.context or metrics.counts["acp_compactions"]:
+        item.last_context = metrics.context
     metrics.finish(False)
     if (
         not key
         or not item.mark
-        or metrics.counts["acp_compactions"]
+        or metrics.compacting
+        or metrics.compaction_failed
+        or (metrics.counts["acp_compactions"] and not sid)
         or (hasattr(item, "owner") and item.owner.cancelled.is_set() is True)
     ):
         item.close()
         return
     item.turns += 1
-    item.until = time.monotonic() + TTL
-    item.timer = threading.Timer(TTL, expire, args=(key, item, item.turns))
+    # One live-only grace turn for pending results. Never extend disk tickets.
+    if item.turns > 25 or (item.turns == 25 and item.mark[3] is None):
+        item.close()
+        return
+    lifetime = min(TTL, 15) if item.parked is not None else TTL
+    item.until = time.monotonic() + lifetime
+    item.timer = threading.Timer(lifetime, expire, args=(key, item, item.turns))
     item.timer.daemon = True
+    park_host = item.park_host
     with lock:
         old = idle.pop(key, None)
-        if len(idle) >= LIMIT:
-            old = idle.pop(next(iter(idle)))
         idle[key] = item
-        item.timer.start()
+        if len(idle) > LIMIT:
+            # Keep live MCP waiters ahead of clean sessions that can resume from disk.
+            victim = next(
+                (k for k, lease_item in idle.items() if lease_item.parked is None),
+                next(iter(idle)),
+            )
+            old = idle.pop(victim)
+        if old is not item:
+            item.timer.start()
+    if park_host is not None and (park_host.cancelled.is_set() or park_host.is_closed):
+        abort_parked(park_host)
     if old:
         old.timer.cancel()
         old.retire()

@@ -82,8 +82,12 @@ class Context(unittest.TestCase):
                 turn.usage(usage)
                 now.return_value = (2, 8, 8)[i]
                 turn.finish(False)
+                if i < 2:
+                    self.assertEqual(diagnostics.snapshot(sid)["context_used"], i)
+                    self.assertEqual(diagnostics.snapshot(sid)["context_size"], 30)
         stats = diagnostics.snapshot(sid)
-        self.assertEqual((stats["context_used"], stats["context_size"]), (1, 30))
+        self.assertNotIn("context_used", stats)
+        self.assertNotIn("context_size", stats)
         self.assertEqual(stats["cached_read_reports"], 1)
         self.assertEqual(stats["cached_read_tokens"], 0)
         self.assertEqual(stats["output_tokens"], 62)
@@ -169,14 +173,24 @@ class Context(unittest.TestCase):
                 {
                     "sessionUpdate": "tool_call_update",
                     "title": "Compacted conversation history",
+                    "status": "completed",
                 }
             )
             item.mark = warm.checkpoint(follow, "ok", [])
-        self.assertNotIn(sid, warm.idle)
+        self.assertIn(sid, warm.idle)
         stats = diagnostics.snapshot(sid)
         self.assertEqual(stats["warm_hits"], 1)
         self.assertEqual(stats["hermes_compactions"], 1)
         self.assertEqual(stats["acp_compactions"], 1)
+
+    def test_failed_or_interrupted_compaction(self):
+        for status in ("failed", "cancelled", "in_progress"):
+            with warm.lease(status, [], sid=status) as (item, _):
+                item.metrics.event(
+                    {"sessionUpdate": "compaction_update", "status": status}
+                )
+                item.mark = warm.checkpoint([], "answer", [])
+            self.assertNotIn(status, warm.idle)
 
     def test_native_updates_without_session_binding(self):
         for kind in ("compaction_update", "compaction_summary_chunk"):

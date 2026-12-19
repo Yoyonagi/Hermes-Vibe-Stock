@@ -35,9 +35,13 @@ class Stock(ProviderProfile):
     def build_api_kwargs_extras(self, *, model=None, reasoning_config=None, **context):
         from agent.reasoning_effort import requested_effort
 
-        target = select_effort(
-            requested_effort(reasoning_config), self.supported_reasoning_efforts(model)
-        )
+        requested = requested_effort(reasoning_config)
+        if (
+            isinstance(reasoning_config, dict)
+            and reasoning_config.get("enabled") is False
+        ):
+            requested = "none"
+        target = select_effort(requested, self.supported_reasoning_efforts(model))
         return ({}, {"reasoning_effort": target}) if target else ({}, {})
 
     def create_client(self, **kwargs):
@@ -47,9 +51,7 @@ class Stock(ProviderProfile):
             from . import warm
             from .bridge import prewarm
 
-            with warm.lock:
-                cold = not warm.idle
-            if cold:
+            if warm.needs_spare():
                 prewarm()
         return Client(**kwargs)
 

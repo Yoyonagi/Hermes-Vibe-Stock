@@ -1,5 +1,31 @@
 # Stock ACP comparison: 0.6 vs 0.7 candidate
 
+### 0.14.0 native continuity
+
+`bench_compact.py --live`: exact random reference after stock /compact in the same child, one new message only. `bench_auto.py --live`: active context 140818 → 275859 → 154300 → 154320; same lease throughout, three hits, one drop, no explicit event. Automatic test checks continuity and acknowledgments, not recall. Both billable. Earlier versions below used different acceptance criteria.
+
+### 0.13.0 native compaction and silent resets
+
+Both checks are billable; do not include in test discovery. `bench_compact.py --live` issued stock `/compact` in a disposable session. One explicit compaction, process exit, no idle lease or resume ticket, exact synthetic reference on fresh Hermes history replay. `bench_auto.py --live` uses up to four turns with large repeated-word samples and requires a 400,000-token reported window. Before guard: 140813 → 275855 → 154306 active tokens, no event and the native session was reused. After guard: 140799 → 275824 → 154306 active, 430382 input on the last turn, zero explicit events, one context reset and no idle lease. The drop is observable, the internal cause is not.
+
+### 0.12.0 interruption and replay
+
+Use the Hermes interpreter as below. Each command is billable and expects pay-as-you-go off and API usage zero. Use a quiet account. `bench_stop.py --live` closed the managed stream after its first text chunk and observed process exit in 9 ms with no idle or bound leases. This is not a GUI click. `bench_history.py --live small` tested a short replay and warm follow-up. `bench_history.py --live large` reported 357,925 input tokens. `bench_recall.py --live large` reported 357,930 and retrieved an additional reference on a warm follow-up without mentioning it in the first answer. `bench_history.py --live boundary` reported 412,924 input and 6,073 active tokens, with exact codes and no reported ACP compaction. These synthetic histories use repeated words, not 400k of sustained active context. No claim about general model quality or native compaction.
+
+
+### 0.10.0 batch and startup checks
+
+Use `bench_read.py --live parked --pair` and `--live queued --pair` separately. Flash low, 47 tools: parked 9.002 + 1.572 s; queued 12.481 + 1.301 s. Both exact. These are one paired observation, not a speed ranking. The parked probe feeds results in reverse order. Host reads themselves are sequential in the probe.
+
+Startup: leave an idle lease for a different synthetic session, bind a fresh session ID and run `bench_acp.handshake(3)` three times with prewarm enabled. Median wait after 3 s lead dropped from 4.505 to 1.479 s. This times actual session/new, no inference. At most one spare can coexist with idle sessions. Synthetic 5,000-message history: 20 warm lease/checkpoint iterations after one cold setup, median 6.680 to 5.585 ms. This improvement is local processing only.
+
+### 0.9.0 single-read experiment
+
+Use the Hermes interpreter and project PYTHONPATH as below. Run `python bench_read.py --live queued` and `python bench_read.py --live parked` separately. Both are billable; check both pools. Requires pay-as-you-go off and zero API usage. Uses the real collector with the stream supplied by the plugin, a temporary random fixture and the real Hermes executor restricted to that one file. Does not test Desktop UI. Only timings inside provider calls are counted, excluding intervening tool execution and billing probes.
+
+Windows, stock 3.2.4, Flash low, 47 tool definitions. Provider seconds (tool request / continuation), in test order: parked 9.073 / 0.805, queued 13.816 / 5.861, parked 13.579 / 0.980, queued 11.566 / 1.058. All exact; separate answer and reasoning callbacks matched. Development samples, not identical builds: the second pair followed the atomic handoff fix. No general speedup claim.
+
+
 Windows 11, Hermes 1.0.7, unmodified Vibe 3.2.4. Three fresh processes per build in A B B A A B order, medians. Small samples, not performance guarantees. No inference for startup or serialization. No overrides for prewarming or persistence. A is the installed 0.6 snapshot, not Git HEAD.
 
 | Measurement | 0.6 | 0.7 | Reduction |

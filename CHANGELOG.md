@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.14.0
+
+- Preserve successful native compactions and report silent context reductions without forcing a replay. Interrupted and failed compactions remain ineligible for reuse.
+- Panel 1.5 shows recent active context and a confirmed compaction marker beside allowance warnings. No changes to token accounting.
+- Parked MCP reads now propagate top-level Hermes errors without changing the returned content.
+
+## 0.13.0
+
+- Retire native sessions when a substantial active-context drop occurs without an explicit compaction notice. Panel 1.4 counts these separately.
+- Add opt-in stock `/compact` and multi-turn threshold checks.
+
+## 0.12.0
+
+- Resolve ID-only ACP permissions against current-prompt tool metadata. Reject unknown, terminal, repeated or conflicting decisions; never copy tool output into the permission description.
+- Release abandoned parked reads on host close or a same-conversation scope change. Other conversations remain untouched.
+- Install, update and roll back the companion package independently. Panel 1.3.0 distinguishes last prompt input from cumulative usage and active context.
+- Billable opt-in managed Stop and synthetic history/recall probes.
+
+## 0.11.1
+
+- Diagnostics companion 1.2.0: session reuse percentage, parked batch and delivered read counts, and a distinct ACP context label. Only aggregate counts exported.
+
+## 0.11.0
+
+- Handle embedded base64 image sources and ACP-style image blocks in addition to URL data blocks. Reject malformed or remote sources and known unsupported vision models before cold session setup.
+- Preserve explicit reasoning-off requests on models offering off. Reject stale explicit off selections rather than silently retaining high effort.
+- One unambiguous allow-once decision per ACP permission request. Deny malformed requests, late decisions after cancellation and gate timeouts.
+- Staged provider-only updates, verified backups and rollback. New control matrix and opt-in vision/switch probes.
+
+## 0.10.0
+
+- An unrelated idle chat no longer suppresses prewarming. Reuse the compaction flag only after exact prefix verification; do not write resume tickets for compacted history.
+- Opt-in parked read batches (up to four). Atomic validation and per-call routing, priority over idle sessions under pool pressure, and whole-prompt provider throughput reporting.
+- `bench_read.py --live parked --pair` verifies two random files with reversed result delivery. Billable.
+
+## 0.9.0
+
+- Opt-in MCP read_file continuation over one stock ACP prompt. Pending requests are scoped to one lease, bounded and never saved to resume tickets. Read results are validated before delivery; cancellation releases the HTTP handler.
+- Added real loopback tests and a billable `bench_read.py` streaming comparison. Default queued batching remains unchanged.
+
+## 0.8.0
+
+- Snapshot tool schemas per handoff, cache up to 512 successful schema fingerprints, reject duplicate function names. Arguments still undergo validation on every request.
+- Allow one extra live turn for matching pending results at the 25-turn boundary. Keep persisted limits unchanged. Malformed tool-call history invalidates reuse.
+- Clarify MCP discovery and transport. Explicit restrictions still apply. Flash sometimes returns no call with “No other tools”; check actual calls rather than assuming success.
+
+## 0.6.0–0.7.0
+
+- Native Hermes prompts, separate profile and memory resources, default prewarm and session resume, latency diagnostics and attachment deduplication.
+
 ## 0.5.0
 
 - Cross-process opt-in ACP resume with durable one-shot tickets, hashed scope/history checks, 24 h / 64 row retention and cold-replay fallback before prompting. No prompt replay.

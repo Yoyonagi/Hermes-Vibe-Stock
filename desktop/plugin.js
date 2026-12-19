@@ -48,12 +48,23 @@ function useReport() {
 
 function Chip() {
   const {report, low} = useReport();
-  return low ? jsx("span", {style:warning, title:"Cached Vibe allowance · advisory only",
-    children:`Vibe low: ${report.allowance.remaining.toFixed(2)}% left`}) : null;
+  const c=report?.counts, used=c?.context_used, size=c?.context_size;
+  const age=Date.now()/1000-report?.updated;
+  const current=Number.isSafeInteger(report?.updated) && age>=0 && age<300;
+  const info=[];
+  if (low) info.push(`Vibe low: ${report.allowance.remaining.toFixed(2)}% left`);
+  if (current && Number.isSafeInteger(used) && used>=0 && Number.isSafeInteger(size) && size>0)
+    info.push(`Vibe last: ${(100*used/size).toFixed(1)}% ctx`);
+  if (current && c?.last_compacted===1) info.push("Vibe compacted");
+  const title="Latest Vibe turn in this profile, not necessarily this chat" +
+    (current && Number.isSafeInteger(used) && Number.isSafeInteger(size) ? ` · ${used} / ${size} active tokens` : "");
+  return info.length ? jsx("span",{style:low?warning:undefined,title,children:info.join(" · ")}) : null;
 }
 
 const fields = [
   ["Turns", "turns"], ["Errors", "errors"], ["Warm hits", "warm_hits"],
+  ["Read batches", "parked_batches"], ["Reads delivered", "delivered_reads"],
+  ["Context drops", "context_drops"],
   ["Hermes compactions", "hermes_compactions"], ["ACP compactions", "acp_compactions"],
   ["Usage reports", "usage_reports"], ["Reported tokens", "total_tokens"],
   ["Input", "input_tokens"], ["Output", "output_tokens"], ["Thought", "thought_tokens"],
@@ -72,6 +83,7 @@ function Pane({storage}) {
     // Legacy snapshots cannot distinguish missing usage fields from zero.
     return reports || (reports == null && count("usage_reports") && value > 0) ? value : null;
   };
+  const turns = count("turns"), hits = count("warm_hits");
   const used = count("context_used"), size = count("context_size");
   const output = count("rate_output_tokens"), elapsed = count("rate_elapsed_ms");
   const row = (label, value) => jsx("div", {
@@ -97,7 +109,9 @@ function Pane({storage}) {
     row("Mean turn",avg("latency_ms","turns")),row("Mean first chunk",avg("first_chunk_ms","first_chunks")),
     row("Mean first event",avg("first_event_ms","first_events")),
     row("Mean first answer",avg("first_answer_ms","first_answers")),
-    row("Last context",size && used != null ? `${used} / ${size} tokens (${(100*used/size).toFixed(1)}%)` : null),
+    row("Session reuse",turns && hits != null && hits <= turns ? `${(100*hits/turns).toFixed(1)}%` : null),
+    row("Last prompt input", count("last_input_tokens")),
+    row("ACP context",size && used != null ? `${used} / ${size} tokens (${(100*used/size).toFixed(1)}%)` : null),
     row("Output / turn time",elapsed && output != null ? `${(1000*output/elapsed).toFixed(1)} tokens/s` : null),
     jsx("p", {children:"First chunk includes thoughts. Answer timing measures ACP text arrival. Output rate uses full turn time for reported output, not generation speed. Session totals, not billing. No provider refresh or spending controls."},"note"),
   ]});

@@ -31,6 +31,8 @@ class Turn:
         self.start = clock()
         self.summary = None
         self.context = None
+        self.compacting = self.compaction_failed = False
+        self.prior_prompt_ms = 0
         self.counts = Counter(
             turns=1,
             errors=0,
@@ -72,18 +74,28 @@ class Turn:
                 and 0 < size < 2**53
             ):
                 self.context = (used, size)
-        # Count affected turns, not lifecycle packets. Even interrupted or
-        # failed compaction leaves the native history unsafe to reuse.
-        if kind in ("compaction_update", "compaction_summary_chunk") or (
-            kind in ("tool_call", "tool_call_update")
-            and event.get("title")
-            in (
-                "Compacting conversation history...",
-                "Compacted conversation history",
-                "Compaction failed",
-            )
+        title = (
+            event.get("title") if kind in ("tool_call", "tool_call_update") else None
+        )
+        if kind in ("compaction_update", "compaction_summary_chunk") or title in (
+            "Compacting conversation history...",
+            "Compacted conversation history",
+            "Compaction failed",
         ):
-            self.counts["acp_compactions"] = 1
+            status = event.get("status")
+            if title == "Compaction failed" or status in (
+                "failed",
+                "cancelled",
+                "aborted",
+            ):
+                self.compaction_failed = True
+            elif status == "completed" and (
+                kind == "compaction_update" or title == "Compacted conversation history"
+            ):
+                self.compacting = False
+                self.counts["acp_compactions"] = 1
+            else:
+                self.compacting = True
         content = event.get("content")
         text = content.get("text") if isinstance(content, dict) else None
         chunk = (
@@ -135,9 +147,12 @@ class Turn:
         self.counts["errors"] = int(failed)
         self.counts["latency_ms"] = round((clock() - self.start) * 1000)
         # Whole-turn throughput, only where both measurements exist.
-        if self.counts["output_reports"] and self.counts["latency_ms"] > 0:
+        # Stock reports usage only at the end of the ACP prompt. Include the
+        # earlier provider segment, not time waiting for the host to approve.
+        elapsed = self.counts["latency_ms"] + self.prior_prompt_ms
+        if self.counts["output_reports"] and elapsed > 0:
             self.counts["rate_output_tokens"] = self.counts["output_tokens"]
-            self.counts["rate_elapsed_ms"] = self.counts["latency_ms"]
+            self.counts["rate_elapsed_ms"] = elapsed
         with _lock:
             totals, previous = _sessions.get(self.key, (Counter(), None))
             # De-duplicate cold replays (TTL, model changes, ACP resets).
@@ -147,8 +162,20 @@ class Turn:
                 previous = marker
             _sessions[self.key] = totals, previous
             totals.update(self.counts)
+            if self.counts["input_reports"]:
+                totals["last_input_tokens"] = self.counts["input_tokens"]
+            else:
+                totals.pop("last_input_tokens", None)
+            totals["last_compacted"] = int(
+                not failed
+                and self.counts["acp_compactions"]
+                and not self.compaction_failed
+            )
             if self.context is not None:
                 totals["context_used"], totals["context_size"] = self.context
+            else:
+                totals.pop("context_used", None)
+                totals.pop("context_size", None)
             _sessions.move_to_end(self.key)
             while len(_sessions) > LIMIT:
                 _sessions.popitem(last=False)

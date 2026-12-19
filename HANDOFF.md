@@ -3,10 +3,24 @@
 Living notes for the next agent (or the owner) picking up this project.
 Update this file when the architecture, deployment, or next steps change.
 Do not put credentials, tokens, profiles, or personal data from the Hermes
-state in this repository. Current target: **Hermes 1.0.6 / Windows 11**, with
-Linux/NAS portability prepared but not yet installed on the NAS.
+state in this repository. Current target: **Hermes 1.0.7 / Windows 11**, with
+Linux/NAS paths tested separately on an older release.
 
-## Snapshot (2026-12-18)
+## Current working version: 0.14.0
+
+The former reset heuristic is now telemetry only (`context_drops`). Retain the same ACP session on successful Vibe compaction with a matching Hermes transcript. The stock Hermes compressor reads usage.prompt_tokens; never substitute ACP occupancy. Companion status is profile-wide, not chat-bound.
+
+Stock automatic context reduction can be silent. The reset heuristic requires a drop of at least 8192 tokens and a quarter of the comparison baseline (previous occupancy at the same window, or input at/above the window). Do not label these confirmed compactions.
+
+Windows: verify Desktop buttons manually before promoting parked reads. Headless AIAgent with a fresh profile denied an ACP permission; zero tools executed. Stock 3.2.4 sends just toolCallId for main-agent approvals: correlate to tool_call and tool_call_update inside the same session/prompt. Keep raw output out of the approval request. Never treat prompt input as a compaction event. See BENCHMARK.md for the synthetic checks.
+
+Use `check_controls.py --check-options` with Hermes Python in a quiet profile. It temporarily changes stock session options and restores the starting selection. `bench_vision.py --live` is billable and sends synthetic images through Flash, Nano and Flash with exact answer checks. Both scripts expect the project and Hermes source on PYTHONPATH. A successful option check is not an inference test for every effort. The model catalog limit and ACP runtime occupancy denominator can differ; never infer billed usage from either.
+
+Parked reads are experimental and opt-in. Before broadening coverage, test Desktop denial and Stop, slow approvals and model-specific behavior. Two-file Flash streaming and four-way loopback routing passed. Do not equate one ACP prompt with one billed model call.
+
+Windows Hermes 1.0.7, stock Vibe 3.2.4. See README and CHANGELOG for current defaults. Prewarm and resume are on by default. SFW NAS last confirmed on 0.5.0. Remaining checks: Desktop approval/deny, Stop and panel rendering, real long chats and a separate NAS upgrade. The notes below are historical, not deployment instructions.
+
+## Historical snapshot (2026-12-18)
 
 - Repository: `Yoyonagi/Hermes-Vibe-Stock` (**public**, `main`). v0.5.0 is
   published at commit `5d81adc` with GitHub release

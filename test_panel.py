@@ -20,6 +20,14 @@ def load(name, file):
 
 
 class Panel(unittest.TestCase):
+    def test_batch_counts_only(self):
+        self.assertEqual(
+            self.panel._counts(
+                {"parked_batches": 2, "delivered_reads": 5, "tool_args": "private"}
+            ),
+            {"parked_batches": 2, "delivered_reads": 5},
+        )
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -75,6 +83,33 @@ class Panel(unittest.TestCase):
         self.window["label"] = "API"
         self.assertIsNone(self.read()["remaining"])
 
+    def test_status_counts(self):
+        diag = load("diagnostics", "vibe_stock/diagnostics.py")
+        t = diag.Turn("panel-status")
+        t.event({"sessionUpdate": "compaction_update", "status": "completed"})
+        t.event({"sessionUpdate": "usage_update", "used": 20, "size": 100})
+        t.finish(False)
+        self.assertTrue(self.panel.publish(diag.snapshot("panel-status"), self.home))
+        self.assertEqual(self.panel.report(self.home)["counts"]["last_compacted"], 1)
+        diag.Turn("panel-status").finish(False)
+        self.assertNotIn("context_used", diag.snapshot("panel-status"))
+
+    def test_last_prompt_is_not_active_context_or_total(self):
+        diag = load("diagnostics", "vibe_stock/diagnostics.py")
+        for amount in [200, 357930]:
+            turn = diag.Turn("isolated")
+            turn.event({"sessionUpdate": "usage_update", "used": 6008, "size": 400000})
+            turn.usage({"inputTokens": amount})
+            turn.finish(False)
+        self.assertTrue(self.panel.publish(diag.snapshot("isolated"), self.home))
+        counts = self.panel.report(self.home)["counts"]
+        self.assertEqual(counts["last_input_tokens"], 357930)
+        self.assertEqual(counts["input_tokens"], 358130)
+        self.assertEqual(counts["context_used"], 6008)
+        missing = diag.Turn("isolated")
+        missing.finish(True)
+        self.assertNotIn("last_input_tokens", diag.snapshot("isolated"))
+
     def test_desktop_metrics(self):
         import shutil
         import subprocess
@@ -120,14 +155,14 @@ class Panel(unittest.TestCase):
         )
         self.assertEqual(full["Mean first event"], "125 ms")
         self.assertEqual(full["Mean first answer"], "1000 ms")
-        self.assertEqual(full["Last context"], "20 / 80 tokens (25.0%)")
+        self.assertEqual(full["ACP context"], "20 / 80 tokens (25.0%)")
         self.assertEqual(full["Output / turn time"], "7.5 tokens/s")
         self.assertEqual(full["Cache read (tokens)"], 0)
         self.assertEqual(full["Input"], "—")
         for label in (
             "Output / turn time",
             "Cache read (tokens)",
-            "Last context",
+            "ACP context",
             "Mean first answer",
         ):
             self.assertEqual(legacy[label], "—")

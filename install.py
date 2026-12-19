@@ -4,10 +4,13 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
+import uuid
 from pathlib import Path
 
 VERSION = "3.2.4"
@@ -149,6 +152,124 @@ def check():
     print("Verified Vibe", version, "and provider files:", TARGET)
 
 
+def _checked_files(folder):
+    if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+        raise ValueError("Not a local provider directory")
+    if {entry.name for entry in folder.iterdir()} - set(FILES) - {"__pycache__"}:
+        raise ValueError("Unexpected provider files; review local changes first")
+    snapshot = {}
+    for name in FILES:
+        path = folder / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Invalid provider file: {name}")
+        data = path.read_bytes()
+        if name.endswith(".py"):
+            compile(data, name, "exec")
+        elif (
+            "name: vibe-stock" not in data.decode().splitlines()
+            or "kind: model-provider" not in data.decode().splitlines()
+        ):
+            raise ValueError("Wrong provider manifest")
+        snapshot[name] = data
+    return snapshot
+
+
+def _panel_files(folder):
+    desktop = folder / "desktop"
+    for directory in (folder, desktop):
+        if directory.is_symlink() or directory.is_junction() or not directory.is_dir():
+            raise ValueError("Invalid panel directory")
+    allowed = {"panel.py", "plugin.yaml", "__init__.py", "desktop", "__pycache__"}
+    if {p.name for p in folder.iterdir()} - allowed or {
+        p.name for p in desktop.iterdir()
+    } != {"plugin.js"}:
+        raise ValueError("Unexpected companion files; review local changes first")
+    result = {}
+    for name in ("panel.py", "plugin.yaml", "__init__.py", "desktop/plugin.js"):
+        path = folder / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Invalid companion file")
+        data = path.read_bytes()
+        if name.endswith(".py"):
+            compile(data, name, "exec")
+        result[name] = data
+    manifest = result["plugin.yaml"].decode().splitlines()
+    if "name: vibe-panel" not in manifest or "kind: standalone" not in manifest:
+        raise ValueError("Not a Vibe diagnostics panel")
+    return result
+
+
+def replace_panel(restore=None):
+    target = HOME / "plugins/vibe-panel"
+    source = {
+        "panel.py": "vibe_stock/panel.py",
+        "plugin.yaml": "desktop/plugin.yaml",
+        "__init__.py": "desktop/__init__.py",
+        "desktop/plugin.js": "desktop/plugin.js",
+    }
+    return _swap(
+        target,
+        "panel",
+        restore,
+        _panel_files,
+        lambda: {name: (ROOT / file).read_bytes() for name, file in source.items()},
+    )
+
+
+def replace_provider(restore=None):
+    return _swap(
+        TARGET, "provider", restore, _checked_files, lambda: _checked_files(SRC)
+    )
+
+
+def _swap(target, kind, restore, check_files, read_source):
+    backups = HOME / "vibe-stock-backups"
+    if restore is not None and not re.fullmatch(kind + r"-[0-9a-f]{32}", restore):
+        raise ValueError("Expected a local plugin backup ID")
+    for folder in (backups, target.parent):
+        if folder.is_symlink() or folder.is_junction():
+            raise ValueError("Refusing redirected plugin or backup directory")
+    original = (
+        None
+        if kind == "panel" and not target.exists() and not target.is_symlink()
+        else check_files(target)
+    )
+    requested = read_source() if restore is None else check_files(backups / restore)
+    if requested == original:
+        return None
+    backups.mkdir(mode=0o700, exist_ok=True)
+    backup = backups / (kind + "-" + uuid.uuid4().hex)
+    with tempfile.TemporaryDirectory(dir=backups, prefix="stage-") as temp:
+        stage = Path(temp) / "ready"
+        stage.mkdir()
+        for name, data in requested.items():
+            (stage / name).parent.mkdir(exist_ok=True)
+            (stage / name).write_bytes(data)
+        if check_files(stage) != requested or (
+            original is not None and check_files(target) != original
+        ):
+            raise RuntimeError("Provider changed during staging")
+        if original is not None:
+            target.rename(backup)
+        else:
+            target.parent.mkdir(exist_ok=True)
+            if target.exists() or target.is_symlink():
+                raise RuntimeError("Panel appeared during installation")
+        try:
+            if original is not None and check_files(backup) != original:
+                raise RuntimeError("Plugin changed during backup; refusing replacement")
+            stage.rename(target)
+            if check_files(target) != requested:
+                raise RuntimeError("Installed files failed verification")
+        except BaseException:
+            if target.exists() and not stage.exists():
+                target.rename(stage)
+            if original is not None:
+                backup.rename(target)
+            raise
+    return backup if original is not None else None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group(required=True)
@@ -159,7 +280,43 @@ def main(argv=None):
         action="store_true",
         help="Compare PyPI metadata with the CLI pin and Python; never install",
     )
+    mode.add_argument(
+        "--update-provider",
+        action="store_true",
+        help="Replace provider files only; save a local rollback ID",
+    )
+    mode.add_argument(
+        "--rollback-provider",
+        metavar="ID",
+        help="Restore an earlier provider-only backup",
+    )
+    mode.add_argument(
+        "--install-panel",
+        action="store_true",
+        help="Install or update the companion package and bundled Desktop renderer",
+    )
+    mode.add_argument(
+        "--rollback-panel", metavar="ID", help="Restore a local companion backup"
+    )
     args = p.parse_args(argv)
+    if args.install_panel or args.rollback_panel is not None:
+        if sys.version_info < (3, 12):
+            raise SystemExit("Use Python 3.12 or newer")
+        saved = replace_panel(args.rollback_panel)
+        if saved:
+            print("Panel rollback ID:", saved.name)
+        print("Verified panel package. Enable vibe-panel, then reload Desktop plugins.")
+        return
+    if args.update_provider or args.rollback_provider is not None:
+        if sys.version_info < (3, 12):
+            raise SystemExit("Use Python 3.12 or newer")
+        saved = replace_provider(args.rollback_provider)
+        if saved:
+            print("Verified provider files. Rollback ID:", saved.name)
+            print("Reload vibe-stock before starting a new conversation.")
+        else:
+            print("Already matches. No changes.")
+        return
     if args.check_updates:
         return check_updates()
     if args.install and TARGET.exists():

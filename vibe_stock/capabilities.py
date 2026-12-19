@@ -86,7 +86,13 @@ def select_effort(effort, levels):
         return None
     if effort in levels:
         return effort
-    aliases = {"none": "off", "minimal": "low", "ultra": "max", "xhigh": "max"}
+    aliases = {
+        "off": "none",
+        "none": "off",
+        "minimal": "low",
+        "ultra": "max",
+        "xhigh": "max",
+    }
     target = aliases.get(effort, effort)
     if target not in levels and target in ("max", "medium"):
         target = "high"

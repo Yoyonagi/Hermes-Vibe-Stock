@@ -8,7 +8,7 @@ committed.
 Tested with Hermes 1.0.6 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
-[`CHAT_INSTALL.md`](CHAT_INSTALL.md) and has not been executed on this NAS yet.
+[`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
 
 ## Use
 
@@ -71,7 +71,15 @@ sessions on 18 Dec 2026 charged only the Vibe pool; API stayed 0. This is an
 observed routing result, not a guarantee of future billing classification.
 Check both PAYG flags and never enable API key fallback for this plugin.
 
-## Operation (0.7.0)
+## Local provider upgrades
+
+Run `python verify.py` on a trusted checkout first. With provider sessions idle, run `python install.py --update-provider`. It stages and verifies just the provider, saves the previous directory under `HERMES_HOME/vibe-stock-backups`, and prints an ID. Restore with `python install.py --rollback-provider ID`. Ordinary swap errors attempt restoration; do not interrupt the two renames. No CLI, login profile, panel or default model changes. Reload with `hermes plugins disable vibe-stock` then `hermes plugins enable vibe-stock --no-allow-tool-override`. Check `hermes plugins show vibe-stock`. `python verify.py --installed` compares against the current checkout, not a rolled-back version.
+
+## Operation (0.14.0)
+
+Vibe owns its working context. Completed native compactions and unexplained occupancy drops keep healthy sessions alive. Failed or unfinished compaction, cancellation, a changed Hermes transcript or a dead process still require recovery. Panel 1.5 shows latest profile-wide Vibe context in the status bar for five minutes after the latest turn (polls every minute). Hover for exact tokens. A confirmed compaction is marked on that turn; a drop alone is not proof. This does not replace the built-in Hermes meter or disable Hermes compression.
+
+Experimental: `HERMES_VIBE_PARK_READS=1` in the launching environment holds the first read batch inside the existing ACP prompt. Unset it for normal queued batching. Up to four calls arriving within 75 ms can join: `read_file`, `search_files`, `skills_list`, `skill_view`, `web_search`, `web_extract`. Late requests after sealing are rejected. Only exact transcript and call matches receive text results, routed by ID even if returned out of order. Hermes still approves and executes tools; writes never park. The 15 s pending lease does not persist. Slow approvals, edits or expiry can force normal history replay. See BENCHMARK.md. No guarantee of lower cost or latency.
 
 - Leading Hermes system/developer instructions become a native Vibe custom
   agent prompt (`system_prompt_id`). A private ACP additional directory holds
@@ -88,8 +96,8 @@ Check both PAYG flags and never enable API key fallback for this plugin.
   to the source memory files, Vibe runtime, or standalone client are needed.
 
 - Bounded ACP sessions: up to 3 idle processes, 120 s idle TTL, 25 turns per
-  lease. An exact transcript/workspace/model/tool/effort match reuses an idle
-  session; dead, edited, compacted or mismatched history starts fresh. Normal
+  lease plus one live-only turn for pending tool results at rollover. An exact transcript/workspace/model/tool/effort match reuses an idle
+  session; dead, edited, Hermes-compacted or mismatched history starts fresh. Normal
   cold starts replay Hermes history, including images.
 - Cross-process resume (disable with `HERMES_VIBE_STOCK_RESUME=0`): stores only
   hashed scope/transcript metadata and the opaque stock ACP session ID in the
@@ -122,13 +130,11 @@ Check both PAYG flags and never enable API key fallback for this plugin.
   occupancy, reported token/cache totals, compaction and errors. Output rate
   includes setup and reasoning, not just decoding. `hermes vibe-panel` exposes the
   latest snapshot plus read-only Vibe allowance freshness/low-threshold state.
-  The optional Desktop pane is installed from `desktop/plugin.js` into
-  `desktop-plugins/vibe-panel`; reload Desktop plugins from Ctrl+K to load it.
-  Desktop visual rendering was not manually verified in this run. To install
-  its CLI companion manually: copy `desktop/__init__.py`, `desktop/plugin.yaml`
-  and `vibe_stock/panel.py` into the plugin directory as `__init__.py`,
-  `plugin.yaml` and `panel.py`, enable it as `vibe-panel`, copy
-  `desktop/plugin.js` to `desktop-plugins/vibe-panel/plugin.js`, then reload.
+  Install or update the companion with `python install.py --install-panel`. Run
+  `hermes plugins enable vibe-panel --no-allow-tool-override` then Ctrl+K → Reload
+  desktop plugins. To restore a previous package, use `python install.py --rollback-panel ID`
+  and reload. Panel 1.3 distinguishes last prompt input from cumulative input and
+  current ACP occupancy. None of these is a subscription balance.
 - Prewarm (disable with `HERMES_VIBE_PREWARM=0`): starts at most one windowless
   spare on client creation, idle-expires after 30 s and sends no dummy prompt.
   Only interpreter startup overlaps client setup. The trade-off is an extra
