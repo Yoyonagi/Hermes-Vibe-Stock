@@ -51,21 +51,35 @@ def replay(vision, n):
     }
 
 
+def breakdown(start, client, request, initialized, ready, closed):
+    return dict(client_s=client-start, lead_s=request-start, connect_s=ready-request,
+                total_s=ready-start, until_initialize_s=initialized-request,
+                session_s=ready-initialized, close_s=closed-ready)
+
+
 def handshake(lead):
+    # Instrument the benchmark process only; never record payloads or session IDs.
+    from unittest.mock import patch
+    opening = b.resume.open_session
+    stamps = []
+
+    def timed_open(*args, **kwargs):
+        stamps.append(clock())
+        return opening(*args, **kwargs)
+
     start = clock()
     client = profile.create_client(acp_cwd=None)
+    created = clock()
     client.instructions = "Synthetic ACP startup measurement."
     if lead:
         time.sleep(max(0, lead - (clock() - start)))
-    ready = clock()
-    with client.connect(45) as (session, _, __):
-        elapsed = clock() - ready
-        assert session["modes"]["currentModeId"] == "ask"
-        return {
-            "lead_s": ready - start,
-            "connect_s": elapsed,
-            "total_s": clock() - start,
-        }
+    with patch.object(b.resume, "open_session", timed_open):
+        request = clock()
+        with client.connect(45) as (session, _, __):
+            ready = clock()
+            assert session["modes"]["currentModeId"] == "ask"
+        closed = clock()
+    return breakdown(start, created, request, stamps[0], ready, closed)
 
 
 def live(args):
@@ -116,7 +130,9 @@ def live(args):
     thought = None
     usage = {}
     tool_ok = None
+    started = clock()
     client = profile.create_client(acp_cwd=None)
+    created = clock()
     if args.lead:
         time.sleep(args.lead)
     t = clock()
@@ -151,6 +167,9 @@ def live(args):
         text = "".join(answer).strip()
         counts = b.diagnostics.snapshot(sid)
         return {
+            "client_s": created - started,
+            "lead_s": t - started,
+            "answer_from_start_s": None if first is None else first + (t - started),
             "answer_s": first,
             "thought_s": thought,
             "total_s": elapsed,

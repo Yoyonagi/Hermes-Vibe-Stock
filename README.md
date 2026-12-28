@@ -5,7 +5,7 @@ over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while usin
 the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
 committed.
 
-0.16.0 candidate verified offline with Hermes 1.1.1 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+0.17.0 candidate verified offline with Hermes 1.1.1 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
 [`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
@@ -75,7 +75,7 @@ Check both PAYG flags and never enable API key fallback for this plugin.
 
 Run `python verify.py` on a trusted checkout first. With provider sessions idle, run `python install.py --update-provider`. It stages and verifies just the provider, saves the previous directory under `HERMES_HOME/vibe-stock-backups`, and prints an ID. Restore with `python install.py --rollback-provider ID`. Ordinary swap errors attempt restoration; do not interrupt the two renames. No CLI, login profile, panel or default model changes. Reload with `hermes plugins disable vibe-stock` then `hermes plugins enable vibe-stock --no-allow-tool-override`. Check `hermes plugins show vibe-stock`. `python verify.py --installed` compares against the current checkout, not a rolled-back version.
 
-## Operation (0.16.0)
+## Operation (0.17.0)
 
 ```text
 Hermes request -> session scope + transcript check
@@ -163,6 +163,7 @@ Experimental: `HERMES_VIBE_PARK_READS=1` in the launching environment holds the 
   current ACP occupancy. None of these is a subscription balance.
 - Prewarm (disable with `HERMES_VIBE_PREWARM=0`): starts at most one windowless
   spare on client creation, idle-expires after 30 s and sends no dummy prompt.
+  A monotonic deadline prevents late checkout even if the timer is delayed.
   Only interpreter startup overlaps client setup. The trade-off is an extra
   process if the selected client is never used. See [measurements](BENCHMARK.md).
 - The host's character counts separate multiline memory entries from subsequent

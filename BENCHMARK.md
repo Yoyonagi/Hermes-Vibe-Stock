@@ -1,5 +1,24 @@
 # Vibe Stock measurements
 
+## 0.17 development: startup latency
+
+Windows 11, Hermes 1.1.1, Vibe 3.2.4. `bench_acp.py --startup` with
+HERMES_VIBE_PREWARM=0, then 1, then 1 with `--lead 4`. Times in seconds:
+
+|Mode|Client|Request through initialize|Session|Ready since start|Close|
+|---|---:|---:|---:|---:|---:|
+|Cold|1.953|6.983|1.112|10.048|1.399|
+|Prewarm|2.132|3.280|0.977|6.389|1.139|
+|Prewarm, request at 4s|2.019|1.085|1.025|6.111|1.146|
+
+`bench_acp.py --live` (subscription required), Flash low, no artificial wait,
+fresh processes, prewarm ON/OFF/OFF/ON. First answer measured from client
+creation, not Python launch: 9.513/11.171/12.708/7.256 s. Title and fact 4/4,
+exact 3/4 (first OFF missed exact). Median ON 8.385 vs OFF 11.939 seconds.
+Small sample on a development build, before final cleanup-lock refactor.
+Prewarming was already the default: this does not establish a version speedup.
+
+
 ## 0.16.0 candidate vs local 0.15.0 with Windows fixes
 
 Windows, Hermes 1.1.1 Python 3.14.9. Run `python -B bench_setup.py` with

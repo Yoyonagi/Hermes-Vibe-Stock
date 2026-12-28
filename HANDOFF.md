@@ -6,7 +6,7 @@ Do not put credentials, tokens, profiles, or personal data from the Hermes
 state in this repository. Current target: **Hermes 1.1.1 / Windows 11**, with
 Linux/NAS paths tested separately on an older release.
 
-## Current working version: 0.16.0 candidate / panel 1.6.0
+## Current working version: 0.17.0 candidate / panel 1.6.0
 
 Native context: check `test_native_meter.py` on 1.1.1. Account for per-request clients, not just agent.client. Recheck renderer, cross-process settlement and plugin loading after Hermes upgrades.
 

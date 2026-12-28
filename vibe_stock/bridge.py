@@ -551,31 +551,44 @@ def take_spare(expected=None):
     with _spare_lock:
         if _spare is None or (expected is not None and _spare[0] is not expected):
             return None
-        stack, pair, timer = _spare
+        stack, pair, timer, deadline = _spare
         _spare = None
     timer.cancel()
-    if expected is not None or pair[1].poll() is not None:
+    if expected is not None or time.monotonic() >= deadline or pair[1].poll() is not None:
         stack.close()
         return None
     return stack, pair
 
 
 def prewarm():
-    # Start interpreter imports only; no ACP session, credentials or tools attached.
+    # Start interpreter imports only; no ACP session or tools attached.
     global _spare
-    with _spare_lock:
-        if _spare is not None:
-            return
-        stack = ExitStack()
-        try:
-            pair = stack.enter_context(transport())
-            timer = threading.Timer(30, take_spare, args=(stack,))
-            timer.daemon = True
-            _spare = stack, pair, timer
-            timer.start()
-        except (RuntimeError, OSError):
-            _spare = None
-            stack.close()
+    retire = []
+    try:
+        with _spare_lock:
+            if _spare is not None:
+                previous, (_, child), expiry, deadline = _spare
+                if time.monotonic() < deadline and child.poll() is None:
+                    return
+                _spare = None
+                expiry.cancel()
+                retire.append(previous)
+            stack = ExitStack()
+            retire.append(stack)
+            try:
+                pair = stack.enter_context(transport())
+                timer = threading.Timer(30, take_spare, args=(stack,))
+                timer.daemon = True
+                deadline = time.monotonic() + 30
+                timer.start()
+            except (RuntimeError, OSError):
+                return
+            _spare = stack, pair, timer, deadline
+            retire.pop()
+    finally:
+        # Windows may still be releasing an old process's working directory.
+        for obsolete in retire:
+            obsolete.close()
 
 
 def drain_spare():
@@ -1001,7 +1014,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities={"session": {"compaction": {}}},
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.16.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.17.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(

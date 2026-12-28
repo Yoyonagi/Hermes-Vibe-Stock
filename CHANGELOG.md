@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.16.0 — candidate
+## 0.17.0 — candidate
+
+- Retire dead or expired spares even if the expiry timer stalls. Avoid waiting for old process cleanup while holding the spare lock.
+- Retry Windows directory removal only on sharing violations after child exit; access denied still fails. No recursive deletion on retries.
+- Split startup benchmark into client construction, ACP initialization, session creation and shutdown. Report first answer from client creation as well as request time.
+
+## 0.16.0
 
 - Cancelled or closed owners cannot satisfy idle lease checks. Drop the new lease cleanly when its cleanup timer fails to start. Reject malformed empty answers.
 - Keep the Windows child tree contained through launcher exit. Add an OS-level regression test.

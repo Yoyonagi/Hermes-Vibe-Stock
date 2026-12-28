@@ -25,6 +25,33 @@ class IsolationTests(unittest.TestCase):
         self.config.write_text(POLICY, encoding="utf-8")
         self.workspace = runpy.run_path(str(MODULE))["isolated_workspace"]
 
+    def test_workspace_release_after_delayed_windows_exit(self):
+        real = os.rmdir
+        busy = PermissionError('synthetic sharing violation')
+        busy.winerror = 32
+        failures = []
+        with self.workspace(self.profile) as cwd:
+            def delayed(path, *args, **kwargs):
+                if Path(path) == cwd and len(failures) < 2:
+                    failures.append(1)
+                    raise busy
+                return real(path, *args, **kwargs)
+            self.enterContext(patch('os.rmdir', delayed))
+        self.assertEqual(len(failures), 2)
+        self.assertFalse(cwd.exists())
+
+    def test_access_denied_not_retried(self):
+        error = PermissionError("access denied")
+        error.winerror = 5
+        workspace = self.workspace.__wrapped__.__globals__["_Workspace"]
+        obj = workspace(dir=self.root)
+        with obj as directory:
+            with patch.object(tempfile.TemporaryDirectory, "cleanup", side_effect=error), patch("time.sleep") as wait:
+                with self.assertRaises(PermissionError):
+                    obj.cleanup()
+                wait.assert_not_called()
+            self.assertTrue(Path(directory).exists())
+
     def test_private_empty_directory_per_connection(self):
         with (
             self.workspace(self.profile) as first,

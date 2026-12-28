@@ -9,12 +9,19 @@ from vibe_stock import bridge
 
 
 class Release(unittest.TestCase):
+    def test_startup_breakdown(self):
+        import bench_acp
+        self.assertEqual(bench_acp.breakdown(10, 11, 14, 14.5, 15, 16), {
+            "client_s":1, "lead_s":4, "connect_s":1, "total_s":5,
+            "until_initialize_s":0.5, "session_s":0.5, "close_s":1,
+        })
+
     def test_wire_versions(self):
         root = Path(__file__).parent
         for name in ("bridge.py", "handoff.py"):
             text = (root / "vibe_stock" / name).read_text(encoding="utf8")
-            self.assertTrue('"version": "0.16.0"' in text, name)
-        for folder, version in (("vibe_stock", "0.16.0"), ("desktop", "1.6.0")):
+            self.assertTrue('"version": "0.17.0"' in text, name)
+        for folder, version in (("vibe_stock", "0.17.0"), ("desktop", "1.6.0")):
             lines = (root / folder / "plugin.yaml").read_text().splitlines()
             self.assertIn("version: " + version, lines)
 

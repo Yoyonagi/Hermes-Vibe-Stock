@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import stat
+import time
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -39,12 +40,34 @@ def check_workspace(profile: Path, cwd: Path) -> None:
         )
 
 
+class _Workspace(TemporaryDirectory):
+    def cleanup(self):
+        try:
+            super().cleanup()
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise
+        # Closing a Windows job initiates asynchronous descendant teardown.
+        # Retry ONLY removal of the now-empty leaf, never recursive deletion.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.16, 0.32):
+            time.sleep(delay)
+            try:
+                os.rmdir(self.name)
+                return
+            except FileNotFoundError:
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32 or delay == 0.32:
+                    raise
+
+
 @contextmanager
 def isolated_workspace(profile: Path) -> Iterator[Path]:
     """Use for both Popen and session/new, through child shutdown."""
     if not profile.is_absolute() or not profile.is_dir():
         raise RuntimeError("Missing absolute Vibe profile directory")
-    with TemporaryDirectory(prefix="acp-", dir=profile.parent) as directory:
+    with _Workspace(prefix="acp-", dir=profile.parent) as directory:
         cwd = Path(directory)
         check_workspace(profile, cwd)
         _recover(profile)
