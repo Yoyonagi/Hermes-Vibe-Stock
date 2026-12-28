@@ -63,7 +63,7 @@ def checkpoint(messages, text, calls):
 
 def delta(mark, messages, *, parked=False):
     n, prefix, answer, ids, signatures = mark
-    if len(messages) < n + 2 or digest(messages[:n]) != prefix:
+    if n < 0 or len(messages) < n + 2:
         return None
     msg = messages[n]
     if msg.get("role") != "assistant":
@@ -98,7 +98,9 @@ def delta(mark, messages, *, parked=False):
         if any(x.get("role") != "tool" for x in messages[n + 1 :]):
             return None
     else:
-        text = msg.get("content") or ""
+        text = msg.get("content")
+        if text is None:
+            text = ""
         if (
             not isinstance(text, str)
             or digest(text.strip()) != answer
@@ -108,6 +110,9 @@ def delta(mark, messages, *, parked=False):
         if len(messages) != n + 2 or messages[-1].get("role") != "user":
             return None
     if summary_marker(messages[n:]) is not None:
+        return None
+    # Reject edited replies cheaply; still authenticate the entire prefix on hits.
+    if digest(messages[:n]) != prefix:
         return None
     return messages[n + 1 :]
 
@@ -142,7 +147,9 @@ class Lease:
                 self.close()
                 if self.owner.cancelled.is_set():
                     raise
+                self.metrics.counts["resume_fallbacks"] = 1
             else:
+                self.metrics.counts["disk_resumes"] = 1
                 self.turns = turns
                 return tail
         self._open(tools, timeout, model, effort, select)
@@ -183,14 +190,23 @@ TTL = 120
 LIMIT = 3
 
 
+def _available(item):
+    owner = item.owner
+    return (
+        time.monotonic() < item.until
+        and owner.cancelled.is_set() is not True
+        and getattr(owner, "is_closed", False) is not True
+        and owner.proc.poll() is None
+    )
+
+
 def needs_spare():
     sid = session_id()
     tag = digest(sid) if sid else None
     with lock:
         return not any(
             (tag is None or item.session_tag == tag)
-            and item.until > time.monotonic()
-            and item.owner.proc.poll() is None
+            and _available(item)
             for item in idle.values()
         )
 
@@ -244,12 +260,10 @@ def lease(key, messages, *, sid=None, store=None):
     tail = None
     if item:
         item.timer.cancel()
-        if (
-            time.monotonic() < item.until
-            and item.turns <= 25
-            and item.owner.proc.poll() is None
-        ):
+        if item.turns <= 25 and _available(item):
             tail = delta(item.mark, messages, parked=item.parked is not None)
+            if tail and not _available(item):
+                tail = None
             # Matching a large transcript can outlast the HTTP wait. Replay the
             # transcript (including its tool results), never rerun the tool.
             if tail and item.parked is not None:
@@ -315,17 +329,25 @@ def lease(key, messages, *, sid=None, store=None):
     item.timer.daemon = True
     park_host = item.park_host
     with lock:
-        old = idle.pop(key, None)
-        idle[key] = item
-        if len(idle) > LIMIT:
-            # Keep live MCP waiters ahead of clean sessions that can resume from disk.
-            victim = next(
-                (k for k, lease_item in idle.items() if lease_item.parked is None),
-                next(iter(idle)),
-            )
-            old = idle.pop(victim)
-        if old is not item:
+        # Don't evict an existing lease or strand a child if Windows cannot
+        # create another timer thread. Never close a connection under lock.
+        try:
             item.timer.start()
+        except RuntimeError:
+            failed = True
+        else:
+            failed = False
+            old = idle.pop(key, None)
+            idle[key] = item
+            if len(idle) > LIMIT:
+                victim = next(
+                    (k for k, other in idle.items() if other.parked is None),
+                    next(iter(idle)),
+                )
+                old = idle.pop(victim)
+    if failed:
+        item.close()
+        return
     if park_host is not None and (park_host.cancelled.is_set() or park_host.is_closed):
         abort_parked(park_host)
     if old:

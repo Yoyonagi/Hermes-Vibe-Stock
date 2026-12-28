@@ -433,12 +433,89 @@ def explain(message):
     return failure(None, {"message": message})
 
 
+def _spawn(*args, **kwargs):
+    if os.name != "nt":
+        return subprocess.Popen(*args, **kwargs)
+
+    # Popen closes the primary thread handle, so resume via the process
+    # handle. Never run the launcher until the entire tree is contained.
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateJobObjectW
+    create.restype = w.HANDLE
+    create.argtypes = [w.LPVOID, w.LPCWSTR]
+    assign = kernel.AssignProcessToJobObject
+    assign.argtypes = [w.HANDLE, w.HANDLE]
+    configure = kernel.SetInformationJobObject
+    configure.argtypes = [w.HANDLE, ct.c_int, w.LPVOID, w.DWORD]
+    close = kernel.CloseHandle
+    close.argtypes = [w.HANDLE]
+    resume = ct.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes = [w.HANDLE]
+    resume.restype = w.LONG
+
+    class Limits(ct.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [
+            ("times", ct.c_longlong * 2), ("flags", w.DWORD),
+            ("working_set", ct.c_size_t * 2), ("active", w.DWORD),
+            ("affinity", ct.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD),
+            ("io", ct.c_ulonglong * 6), ("memory", ct.c_size_t * 4),
+        ]
+
+    job = create(None, None)  # private, non-inheritable
+    if not job:
+        raise ct.WinError(ct.get_last_error())
+    lock = threading.Lock()
+
+    def release():
+        nonlocal job
+        with lock:
+            if job:
+                if not close(job):
+                    raise ct.WinError(ct.get_last_error())
+                job = None
+
+    proc = None
+    try:
+        limits = Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not configure(job, 9, ct.byref(limits), ct.sizeof(limits)):
+            raise ct.WinError(ct.get_last_error())
+        kwargs["creationflags"] |= 0x4  # CREATE_SUSPENDED
+        proc = subprocess.Popen(*args, **kwargs)
+        if not assign(job, int(proc._handle)):
+            raise ct.WinError(ct.get_last_error())
+        proc._vibe_release_job = release
+        status = resume(int(proc._handle))
+        if status < 0:
+            raise OSError(f"NtResumeProcess failed: {status:#x}")
+        return proc
+    except BaseException:
+        release()
+        if proc is not None:
+            ACPClient._terminate_process(proc)
+            for pipe in (proc.stdin, proc.stdout):
+                with suppress(OSError):
+                    pipe.close()
+        raise
+
+
+def _stop(proc):
+    # A launcher may already have exited with its descendants still running.
+    release = getattr(proc, "_vibe_release_job", None)
+    if release is not None:
+        release()
+    if proc.poll() is None:
+        ACPClient._terminate_process(proc)
+
+
 @contextmanager
 def transport(*, native=True):
     with isolated_workspace(Path(child_env()["VIBE_HOME"])) as cwd:
         if not EXE.is_file():
             raise RuntimeError("Missing official Vibe ACP executable: " + str(EXE))
-        proc = subprocess.Popen(
+        proc = _spawn(
             [str(EXE)],
             cwd=str(cwd),
             env=dict(
@@ -459,8 +536,7 @@ def transport(*, native=True):
         try:
             yield cwd, proc
         finally:
-            if proc.poll() is None:
-                ACPClient._terminate_process(proc)
+            _stop(proc)
             for pipe in (proc.stdin, proc.stdout):
                 with suppress(OSError):
                     pipe.close()
@@ -591,13 +667,25 @@ def _connect_meter():
     try:
         import hermes_cli
 
-        if getattr(hermes_cli, "__version__", None) != "1.0.7":
+        if getattr(hermes_cli, "__version__", None) not in ("1.0.7", "1.1.1"):
             return
         from gateway import session_usage as gateway
 
         with _meter_lock:
             stats, render = gateway.usage_stats, gateway.tui_usage
             from agent import context_breakdown as breakdown
+
+            # Check both gateway functions before installing even the Desktop hook.
+            legacy = (
+                getattr(stats, "_vibe_meter_v1", False)
+                and stats.__module__ == render.__module__
+            )
+            if not getattr(stats, "_vibe_meter_v2", False) and not legacy and any(
+                getattr(fn, "__module__", None) != gateway.__name__
+                or hasattr(fn, "__wrapped__")
+                for fn in (stats, render)
+            ):
+                return
 
             compute = breakdown.compute_session_context_breakdown
             if (
@@ -640,16 +728,7 @@ def _connect_meter():
                 vars(breakdown)["compute_session_context_breakdown"] = desktop_context
             if getattr(stats, "_vibe_meter_v2", False):
                 return
-            legacy = (
-                getattr(stats, "_vibe_meter_v1", False)
-                and stats.__module__ == render.__module__
-            )
-            if not legacy and any(
-                getattr(fn, "__module__", None) != gateway.__name__
-                or hasattr(fn, "__wrapped__")
-                for fn in (stats, render)
-            ):
-                return
+
 
             class DisplayStats(dict):
                 # Local annotation only, not a new field in Hermes's wire protocol.
@@ -718,6 +797,10 @@ def _connect_meter():
 
 
 class Client(ACPClient):
+    # Base close() drains the active set via this hook, including direct
+    # connections with no bound owner. Release the tree, not just its root.
+    _terminate_process = staticmethod(_stop)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.owners = set()
@@ -757,11 +840,18 @@ class Client(ACPClient):
             for owner in self.owners:
                 owner.cancel()
         warm.abort_parked(self)
-        if self.notify:
-            with suppress(OSError, ValueError):
-                self.notify()
-        if self.proc is not None and self.proc.poll() is None:
-            self._terminate_process(self.proc)
+        notify = self.notify
+        if notify:
+            # A stalled ACP reader can block a flushed pipe write indefinitely.
+            def best_effort_cancel():
+                with suppress(Exception):
+                    notify()
+            with suppress(RuntimeError):
+                sender = threading.Thread(target=best_effort_cancel, daemon=True)
+                sender.start()
+                sender.join(0.1)
+        if self.proc is not None:
+            _stop(self.proc)
 
     instructions: str | None = None
     default_command = str(EXE)
@@ -911,7 +1001,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities={"session": {"compaction": {}}},
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.15.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.16.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(
@@ -919,12 +1009,17 @@ class Client(ACPClient):
             )
             yield session, call, rpc
         finally:
+            # Cancellation can precede publication of self.proc. Do not wait
+            # for a launcher or its inherited pipe handles in that case.
+            if self.cancelled.is_set():
+                _stop(proc)
             with suppress(Exception):
                 proc.stdin.close()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self._terminate_process(proc)
+                pass
+            _stop(proc)  # release any remaining writers before joining read()
             with self._active_process_lock:
                 self._active_processes.discard(proc)
             thread.join(1)
@@ -1013,7 +1108,12 @@ class Client(ACPClient):
                         elif tail:
                             item.metrics.counts["warm_hits"] = 1
                     if tail:
-                        _, prompt = prepare(tail, tools, choice, continuation=True)
+                        # A parked iterator consumes validated text directly over MCP.
+                        # All other continuations already have session instructions.
+                        if park and item.parked is not None:
+                            prompt = []
+                        else:
+                            _, prompt = prepare(tail, continuation=True)
                     check_images(model, prompt)
                     item.owner.turn_timeout = timeout
                     return tail, prompt
@@ -1036,8 +1136,10 @@ class Client(ACPClient):
                             item.close()
                             item.park_host = item.last_context = None
                             item.turns = item.metrics.prior_prompt_ms = 0
+                            item.metrics.counts["expired_reads"] = 1
                             item.metrics.counts["warm_hits"] = 0
                             tail, prompt = setup(None, bindings)
+                    item.metrics.prepared(len(messages), tail)
                     logging.getLogger(__name__).info(
                         "Vibe ACP reuse=%s bound=%s messages=%d/%d effort=%s",
                         bool(tail),
@@ -1056,6 +1158,7 @@ class Client(ACPClient):
                         h.begin()
                         if park and item.turns < 25:
                             h.park_notify = item.owner.inbox.put
+                        item.metrics.counts["acp_prompts"] = 1
                         it = item.rpc(
                             "session/prompt",
                             sessionId=item.session["sessionId"],

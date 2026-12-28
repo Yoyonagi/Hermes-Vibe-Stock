@@ -41,6 +41,15 @@ class NativeMeter(TestCase):
             context_compressor=self.comp,
         )
 
+    def test_foreign_renderer_leaves_all_hooks_untouched(self):
+        import hermes_cli
+        self.enterContext(patch.object(hermes_cli, "__version__", "1.1.1"))
+        stats, compute = gateway.usage_stats, breakdown.compute_session_context_breakdown
+        with patch.object(gateway, "tui_usage", lambda stats: stats):
+            bridge._connect_meter()
+            self.assertIs(gateway.usage_stats, stats)
+            self.assertIs(breakdown.compute_session_context_breakdown, compute)
+
     def turn(self, tokens=430426, compact=False, **extras):
         def stream(*args, **kwargs):
             if compact:

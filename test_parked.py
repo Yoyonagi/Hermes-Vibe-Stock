@@ -156,12 +156,20 @@ class Parked(unittest.TestCase):
                     {"role": "tool", "tool_call_id": call.id, "content": "fixture"},
                 ]
             )
-            self.assertEqual(turn().content, "fixture")
+            with patch.object(bridge, "prepare", wraps=bridge.prepare) as prepare:
+                self.assertEqual(turn().content, "fixture")
+                self.assertEqual(prepare.call_count, 0)
             self.assertEqual(starts, ["session/prompt"])
             checks[0].assert_called_once()
             stats = bridge.diagnostics.snapshot("parked-rate")
             self.assertEqual(stats["rate_elapsed_ms"], stats["latency_ms"])
             self.assertEqual(stats["parked_batches"], 1)
+            self.assertEqual(stats["setup_samples"], 2)
+            self.assertEqual(stats["live_reuses"], 1)
+            self.assertEqual(stats["cold_starts"], 1)
+            self.assertEqual(stats["acp_prompts"], 1)
+            self.assertEqual(stats["history_skipped"], 2)
+            self.assertGreaterEqual(stats["setup_ms"], 0)
             self.assertEqual(stats["delivered_reads"], 1)
 
     def test_abort_releases_http_and_blocks_late_result(self):

@@ -1,4 +1,24 @@
-# Stock ACP comparison: 0.6 vs 0.7 candidate
+# Vibe Stock measurements
+
+## 0.16.0 candidate vs local 0.15.0 with Windows fixes
+
+Windows, Hermes 1.1.1 Python 3.14.9. Run `python -B bench_setup.py` with
+Hermes and this checkout on PYTHONPATH. Synthetic data only. Median of seven
+ten-call batches per case on one machine; not model, billing or network latency.
+
+| Operation | Baseline | Candidate |
+| --- | ---: | ---: |
+| 256 × 4096 characters, edited answer rejected | 4.893 ms | 0.003 ms |
+| Same prefix, valid continuation | 4.901 ms | 5.340 ms |
+| New text envelope with vs without 250 unused tool names, same candidate | 0.166 ms | 0.001 ms |
+
+Valid matches still hash the full prefix. Do not infer a general speedup.
+The 512 KiB tool envelope took 1.495 ms on baseline. It is now omitted only
+on parked delivery (loopback test: zero prepare calls on the continuation).
+`python -B bench_acp.py --startup` with HERMES_VIBE_PREWARM=0: one official
+ask-mode handshake, 5.72 s connect / 7.20 s including setup, no model prompt.
+
+## Stock ACP comparison: 0.6 vs 0.7 candidate
 
 ### 0.14.0 native continuity
 

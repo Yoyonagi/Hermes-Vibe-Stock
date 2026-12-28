@@ -9,6 +9,18 @@ class Sessions(unittest.TestCase):
     def tearDown(self):
         warm.drain()
 
+    def test_cancel_after_pool_insert_never_reuses_owner(self):
+        from threading import Event
+        with warm.lease("late", [], sid="late") as (item, _):
+            item.owner = Mock(cancelled=Event())
+            item.owner.proc.poll.return_value = None
+            item.mark = warm.checkpoint([], "ok", [])
+        item.owner.cancelled.set()
+        follow = [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+        with warm.lease("late", follow, sid="late") as (fresh, tail):
+            self.assertIsNone(tail)
+            self.assertIsNot(fresh, item)
+
     def test_idle_other_conversation_does_not_block_preparation(self):
         with warm.lease("old", [], sid="first") as (item, _):
             item.owner = Mock()
@@ -25,6 +37,16 @@ class Sessions(unittest.TestCase):
                 profile.create_client(acp_cwd=None)
                 start.assert_called_once()
             self.assertEqual(list(warm.idle), ["old"])
+
+    def test_timer_failure_releases_lease_without_losing_answer(self):
+        closed = Mock()
+        with patch.object(warm.threading.Timer, "start", side_effect=RuntimeError("exhausted")):
+            with warm.lease("timer", [], sid="timer") as (item, _):
+                item.owner = Mock()
+                item.stack.callback(closed)
+                item.mark = warm.checkpoint([], "ok", [])
+        self.assertNotIn("timer", warm.idle)
+        closed.assert_called_once()
 
     def test_summary_checked_once_then_only_new_messages(self):
         store = Mock(key="chat")

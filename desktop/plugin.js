@@ -62,7 +62,11 @@ function Chip() {
 }
 
 const fields = [
-  ["Turns", "turns"], ["Errors", "errors"], ["Warm hits", "warm_hits"],
+  ["Turns", "turns"], ["Errors", "errors"], ["Reuse incl. disk", "warm_hits"],
+  ["Live reuses", "live_reuses"], ["Disk resumes", "disk_resumes"],
+  ["Cold starts", "cold_starts"], ["Resume setup fallbacks", "resume_fallbacks"],
+  ["ACP prompt attempts", "acp_prompts"], ["History messages skipped", "history_skipped"],
+  ["Expired at delivery", "expired_reads"],
   ["Read batches", "parked_batches"], ["Reads delivered", "delivered_reads"],
   ["Context drops", "context_drops"],
   ["Hermes compactions", "hermes_compactions"], ["ACP compactions", "acp_compactions"],
@@ -107,13 +111,14 @@ function Pane({storage}) {
     jsx("p", {children:count("turns") ? (Number.isSafeInteger(report.updated) ? new Date(report.updated*1000).toLocaleString() : "Time unavailable") : "No completed turns recorded"},"stamp"),
     ...fields.map(([label,key])=>row(label,metric(key))),
     row("Mean turn",avg("latency_ms","turns")),row("Mean first chunk",avg("first_chunk_ms","first_chunks")),
+    row("Mean setup",avg("setup_ms","setup_samples")),
     row("Mean first event",avg("first_event_ms","first_events")),
     row("Mean first answer",avg("first_answer_ms","first_answers")),
     row("Session reuse",turns && hits != null && hits <= turns ? `${(100*hits/turns).toFixed(1)}%` : null),
     row("Last prompt input", count("last_input_tokens")),
     row("ACP context",size && used != null ? `${used} / ${size} tokens (${(100*used/size).toFixed(1)}%)` : null),
     row("Output / turn time",elapsed && output != null ? `${(1000*output/elapsed).toFixed(1)} tokens/s` : null),
-    jsx("p", {children:"First chunk includes thoughts. Answer timing measures ACP text arrival. Output rate uses full turn time for reported output, not generation speed. Session totals, not billing. No provider refresh or spending controls."},"note"),
+    jsx("p", {children:"Setup covers lease acquisition through prompt preparation or parked delivery. Reuse includes disk resumes. First chunk includes thoughts. Answer timing measures ACP text arrival. Output rate uses full turn time for reported output, not generation speed. Session totals, not billing. No provider refresh or spending controls."},"note"),
   ]});
 }
 

@@ -5,7 +5,7 @@ over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while usin
 the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
 committed.
 
-Tested with Hermes 1.0.6 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+0.16.0 candidate verified offline with Hermes 1.1.1 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
 [`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
@@ -27,7 +27,7 @@ capabilities, with explicit checks before image turns and effort selection.
 
 ## Windows install
 
-Requires Python 3.12+ and Hermes 1.0.6. An existing Hermes/Vibe profile is not
+Requires Python 3.12+ and compatible Hermes ACP interfaces. An existing Hermes/Vibe profile is not
 changed.
 
 ```powershell
@@ -75,11 +75,35 @@ Check both PAYG flags and never enable API key fallback for this plugin.
 
 Run `python verify.py` on a trusted checkout first. With provider sessions idle, run `python install.py --update-provider`. It stages and verifies just the provider, saves the previous directory under `HERMES_HOME/vibe-stock-backups`, and prints an ID. Restore with `python install.py --rollback-provider ID`. Ordinary swap errors attempt restoration; do not interrupt the two renames. No CLI, login profile, panel or default model changes. Reload with `hermes plugins disable vibe-stock` then `hermes plugins enable vibe-stock --no-allow-tool-override`. Check `hermes plugins show vibe-stock`. `python verify.py --installed` compares against the current checkout, not a rolled-back version.
 
-## Operation (0.15.0)
+## Operation (0.16.0)
+
+```text
+Hermes request -> session scope + transcript check
+  matching live lease -> send tail or deliver validated parked results
+  matching disk ticket -> new process + ACP resume -> send tail
+  no match / rejected resume setup -> fresh session + full prompt
+ACP tool requests -> local handoff -> Hermes approval and execution
+```
+
+A failed resume may fall back to a clean **session**, not a different model.
+Never retry a submitted prompt. Edited assistant replies reject reuse before
+hashing the long history; accepted continuations still check the full prefix.
+Parked reads stay opt-in. Pending reads bypass redundant history construction,
+not approval, result matching or workspace validation.
+
+Panel 1.6 distinguishes live reuse from disk resume. Setup runs from lease
+acquisition through preparation or parked delivery, not model generation.
+A cold start may be the first message; a resume fallback counts a rejected
+setup, not an additional user request. Messages skipped excludes tool payload
+bytes and is not a reduction in billed tokens. Prompt attempts count calls
+into the ACP prompt path, not network receipts. Missing counters on older
+providers are unknown, not zero. The panel is the latest published session,
+not necessarily the foreground tab. No text or session IDs are added.
+
 
 Vibe owns its working context. Completed native compactions and unexplained occupancy drops keep healthy sessions alive. Failed or unfinished compaction, cancellation, a changed Hermes transcript or a dead process still require recovery. Panel 1.5 shows latest profile-wide Vibe context in the status bar for five minutes after the latest turn (polls every minute). Hover for exact tokens. A confirmed compaction is marked on that turn; a drop alone is not proof. The companion is separate from the native meter.
 
-On Hermes 1.0.7, the provider also wraps `gateway.session_usage.usage_stats`, `tui_usage` and `agent.context_breakdown.compute_session_context_breakdown` in memory after a valid ACP occupancy report. Only matching Vibe turns get a different nested `usage` context display. The displayed compression count includes successful confirmed ACP compactions observed for this session in this process, never inferred drops. Auxiliary requests such as chat titles do not replace the main context sample. No Hermes files, compressor settings, raw prompt counts, or billing data are changed. This is a private integration, not a supported provider API. A serialized stats-only snapshot, different Hermes version, no occupancy, or a stale/mismatched chat falls back to the original meter. Launch with `HERMES_VIBE_NATIVE_METER=0` to disable. Restart the gateway to unload the in-memory wrappers completely.
+On Hermes 1.0.7 and 1.1.1, the provider also wraps `gateway.session_usage.usage_stats`, `tui_usage` and `agent.context_breakdown.compute_session_context_breakdown` in memory after a valid ACP occupancy report. Only matching Vibe turns get a different nested `usage` context display. The displayed compression count includes successful confirmed ACP compactions observed for this session in this process, never inferred drops. Auxiliary requests such as chat titles do not replace the main context sample. No Hermes files, compressor settings, raw prompt counts, or billing data are changed. This is a private integration, not a supported provider API. A serialized stats-only snapshot, different Hermes version, no occupancy, or a stale/mismatched chat falls back to the original meter. Launch with `HERMES_VIBE_NATIVE_METER=0` to disable. Restart the gateway to unload the in-memory wrappers completely.
 
 Experimental: `HERMES_VIBE_PARK_READS=1` in the launching environment holds the first read batch inside the existing ACP prompt. Unset it for normal queued batching. Up to four calls arriving within 75 ms can join: `read_file`, `search_files`, `skills_list`, `skill_view`, `web_search`, `web_extract`. Late requests after sealing are rejected. Only exact transcript and call matches receive text results, routed by ID even if returned out of order. Hermes still approves and executes tools; writes never park. The 15 s pending lease does not persist. Slow approvals, edits or expiry can force normal history replay. See BENCHMARK.md. No guarantee of lower cost or latency.
 
@@ -190,7 +214,7 @@ hermes plugins enable vibe-stock --no-allow-tool-override
 
 and verify a **new** session. `hermes plugins validate <dir>` must pass. The
 provider uses some internal Hermes helpers (ACP client/bridge, approval gate,
-session context) and is pinned to Hermes 1.0.x interfaces; run `verify.py` after
+session context) and uses version-sensitive Hermes interfaces; run `verify.py` after
 Hermes updates. Disable with `hermes plugins disable vibe-stock`. No Hermes
 core patch is used. Recommended limits: keep it on Nano/Flash for daily use and
 do not run broad live model sweeps; allowance is finite.

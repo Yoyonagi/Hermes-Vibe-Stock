@@ -124,7 +124,7 @@ class Reliability(TestCase):
             (True, None, "intro"),
             (True, "required", ""),
         ):
-            item = Mock(session={"sessionId": "s"}, rpc=rpc)
+            item = Mock(session={"sessionId": "s"}, rpc=rpc, metrics=warm.Turn(None))
             item.h.calls = []
             item.h.end.return_value = [call]
             item.start.return_value = None

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0 — candidate
+
+- Cancelled or closed owners cannot satisfy idle lease checks. Drop the new lease cleanly when its cleanup timer fails to start. Reject malformed empty answers.
+- Keep the Windows child tree contained through launcher exit. Add an OS-level regression test.
+- Skip unused parked prompt envelopes and redundant continuation tool catalogs. Reject invalid tails before hashing long prefixes.
+- Panel 1.6 separates live reuse, disk resumes, setup fallbacks, cold starts, prompt attempts and setup time. Check gateway compatibility before attaching a Desktop meter on Hermes 1.1.1.
+
 ## 0.15.0
 
 - Pause the ACP model timeout while the Hermes approval gate waits. Reject expired parked reads after transcript matching; parked mode remains opt-in.

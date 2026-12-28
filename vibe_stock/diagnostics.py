@@ -40,6 +40,15 @@ class Turn:
             hermes_compactions=0,
             acp_compactions=0,
             warm_hits=0,
+            live_reuses=0,
+            disk_resumes=0,
+            cold_starts=0,
+            resume_fallbacks=0,
+            acp_prompts=0,
+            setup_samples=0,
+            setup_ms=0,
+            history_skipped=0,
+            expired_reads=0,
             first_events=0,
             first_event_ms=0,
             first_answers=0,
@@ -125,6 +134,16 @@ class Turn:
                     elapsed = round((clock() - self.start) * 1000)
                 self.counts[f"first_{name}s"] = 1
                 self.counts[f"first_{name}_ms"] = elapsed
+
+    def prepared(self, total, tail):
+        """One observation per ready turn. Count messages, not billable tokens."""
+        self.counts["setup_samples"] = 1
+        self.counts["setup_ms"] = max(0, round((clock() - self.start) * 1000))
+        if tail:
+            self.counts["history_skipped"] = total - len(tail)
+            self.counts["live_reuses"] = int(not self.counts["disk_resumes"])
+        else:
+            self.counts["cold_starts"] = 1
 
     def discard_answer(self):
         self.counts["first_answers"] = 0

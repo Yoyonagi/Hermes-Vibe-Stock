@@ -3,12 +3,12 @@
 Living notes for the next agent (or the owner) picking up this project.
 Update this file when the architecture, deployment, or next steps change.
 Do not put credentials, tokens, profiles, or personal data from the Hermes
-state in this repository. Current target: **Hermes 1.0.7 / Windows 11**, with
+state in this repository. Current target: **Hermes 1.1.1 / Windows 11**, with
 Linux/NAS paths tested separately on an older release.
 
-## Current working version: 0.15.0
+## Current working version: 0.16.0 candidate / panel 1.6.0
 
-Native context: check `test_native_meter.py` on 1.0.7. Account for per-request clients, not just agent.client. Recheck renderer, cross-process settlement and plugin loading after Hermes upgrades.
+Native context: check `test_native_meter.py` on 1.1.1. Account for per-request clients, not just agent.client. Recheck renderer, cross-process settlement and plugin loading after Hermes upgrades.
 
 The former reset heuristic is now telemetry only (`context_drops`). Retain the same ACP session on successful Vibe compaction with a matching Hermes transcript. The stock Hermes compressor reads usage.prompt_tokens; never substitute ACP occupancy. Companion status is profile-wide, not chat-bound.
 
@@ -220,11 +220,12 @@ warns. The warning is informational only; there is no hard spending cap.
 
 ## Next steps (priority order)
 
-1. **v0.5.0 is published (commit `5d81adc`):** public repo + GitHub release
-   done, source archive excludes environment/profile/cache/logs. The long
-   final independent precommit reviewer was interrupted before returning a
-   verdict; earlier targeted reviews and all offline/live checks below stand.
-   A fresh independent review after any further code change is still wise.
+1. **Validate the candidate before rollout.** Run `python -B verify.py`,
+   `node desktop/test_plugin.mjs`, then the opt-in prompt-free startup check
+   in BENCHMARK.md. The checkout is not the installed build. Preserve existing
+   files and use the installer only when idle and approved. Recheck both the
+   provider and companion. Do not mix the following historical records with
+   the current verification results.
 2. **Owner-visible Windows checks:** have the owner press Ctrl+K → Reload
    desktop plugins; confirm the **Vibe diagnostics** pane renders and the
    low-allowance warning threshold changes. If needed, restart Hermes Desktop

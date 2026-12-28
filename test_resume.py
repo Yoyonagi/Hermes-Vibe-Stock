@@ -64,6 +64,8 @@ class Resume(unittest.TestCase):
                 self.assertEqual(opened, [self.acp, None] if fail else [self.acp])
                 self.assertEqual(tail, None if fail else self.follow[-1:])
                 self.assertEqual(item.turns, 0 if fail else 3)
+                self.assertEqual(item.metrics.counts["disk_resumes"], int(not fail))
+                self.assertEqual(item.metrics.counts["resume_fallbacks"], int(fail))
                 self.assertIsNone(store.claim(self.follow))
 
     def test_cancelled_resume_does_not_fallback(self):

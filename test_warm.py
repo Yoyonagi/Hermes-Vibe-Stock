@@ -3,6 +3,24 @@ import unittest
 
 
 class Warm(unittest.TestCase):
+    def test_invalid_tail_skips_prefix_work(self):
+        from unittest.mock import patch
+        from vibe_stock import warm
+        prev = [{"role": "user", "content": "large"}]
+        mark = warm.checkpoint(prev, "ok", [])
+        bad = prev + [{"role": "assistant", "content": "edited"}, prev[0]]
+        with patch.object(warm, "digest", wraps=warm.digest) as spy:
+            self.assertIsNone(warm.delta(mark, bad))
+            self.assertNotIn((prev,), [call.args for call in spy.call_args_list])
+
+    def test_malformed_assistant_is_never_an_empty_answer(self):
+        from vibe_stock.warm import checkpoint, delta
+        mark = checkpoint([], "", [])
+        for value in (False, 0, [], {}):
+            with self.subTest(value=value):
+                bad = [{"role": "assistant", "content": value}, {"role": "user", "content": "ok"}]
+                self.assertIsNone(delta(mark, bad))
+
     def test_prefix(self):
         from vibe_stock.warm import checkpoint, delta
 

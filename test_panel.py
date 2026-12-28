@@ -20,6 +20,12 @@ def load(name, file):
 
 
 class Panel(unittest.TestCase):
+    def test_setup_counts_only(self):
+        expected = dict(live_reuses=4, disk_resumes=2, cold_starts=1, setup_ms=350,
+                        setup_samples=7, history_skipped=44, expired_reads=0,
+                        resume_fallbacks=1, acp_prompts=5)
+        self.assertEqual(self.panel._counts(dict(expected, prompt="PRIVATE")), expected)
+
     def test_batch_counts_only(self):
         self.assertEqual(
             self.panel._counts(
