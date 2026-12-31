@@ -63,6 +63,63 @@ class Panel(unittest.TestCase):
         self.assertTrue(self.read(threshold=0)["low"])
         self.assertEqual(self.read()["remaining"], 0)
 
+    def test_week_and_month_expire_independently(self):
+        self.window.update(used_percent=31, reset_at="2026-02-01T00:00:00Z")
+        week = dict(label="Vibe weekly", used_percent=95, reset_at="2026-01-01T00:01:00Z")
+        self.provider["windows"].append(week)
+        result = self.read()
+        self.assertEqual(result.get("reset_at"), "2026-02-01T00:00:00+00:00")
+        self.assertFalse(result["low"])
+        self.assertTrue(result["weekly"]["low"])
+        self.assertEqual(result["weekly"]["remaining"], 5)
+        self.assertFalse(self.read(threshold=-1)["weekly"]["low"])
+        self.assertEqual(self.read(60)["weekly"]["state"], "stale")
+        self.assertEqual(self.read(60)["remaining"], 69)
+        self.provider["windows"].append(week)
+        self.assertFalse(self.read()["weekly"]["low"])
+
+    def test_explicit_probe_snapshot_supplies_week_without_modifying_quota_cache(self):
+        import usage
+
+        self.read()
+        original = self.path.read_bytes()
+        week = dict(name="week", usage_percentage=95, resets_at=None, private="SECRET")
+        raw = dict(vibe_budget=dict(included=True, usage_percentage=11, windows=[week]),
+                   api_budget=dict(usage_percentage=100), email="SECRET")
+        usage.save_panel_cache(self.home, raw, "2026-01-01T00:00:01Z")
+        report = self.panel.allowance(self.home, now=1767225602)
+        self.assertEqual(report["remaining"], 89)
+        self.assertTrue(report["weekly"]["low"])
+        self.assertIsNone(report["weekly"]["reset_at"])
+        self.assertEqual(self.path.read_bytes(), original)
+        cached = (self.home / "vibe-stock-allowance.json").read_text()
+        self.assertNotIn("SECRET", cached)
+        self.assertNotIn("api_budget", cached)
+        self.data["fetched_at"] = "2026-01-01T00:00:02Z"
+        self.assertTrue(self.read(3)["weekly"]["low"])
+        self.provider["unavailable_reason"] = "no-data"
+        self.assertFalse(self.read(3)["weekly"]["low"])
+        self.provider.pop("unavailable_reason")
+        self.data["fetched_at"] = "2026-01-01T00:00:00Z"
+        self.assertFalse(self.read(902)["weekly"]["low"])
+        raw["vibe_budget"]["included"] = False
+        usage.save_panel_cache(self.home, raw, "2026-01-01T00:00:02Z")
+        self.assertIsNone(self.read(3)["remaining"])
+        self.assertFalse(self.read(3)["weekly"]["low"])
+
+    def test_older_probe_only_fills_omitted_week(self):
+        week = dict(label="Vibe weekly", used_percent=95)
+        self.provider["windows"].append(week)
+        (self.home / "vibe-stock-allowance.json").write_text(json.dumps(self.data))
+        self.data["fetched_at"] = "2026-01-01T00:00:01Z"
+        self.provider["windows"] = [self.window]
+        self.assertTrue(self.read(2)["weekly"]["low"])
+        for rows in ([dict(week, used_percent=None)], [dict(week, reset_at="invalid")],
+                     [None], [{"used_percent": 95}], [week, dict(week, label="Vibe week")]):
+            with self.subTest(rows=rows):
+                self.provider["windows"] = [self.window, *rows]
+                self.assertEqual(self.read(2)["weekly"]["state"], "unavailable")
+
     def test_expiry(self):
         self.assertTrue(self.read(899)["low"])
         self.assertEqual(self.read(901)["state"], "stale")
@@ -140,7 +197,7 @@ class Panel(unittest.TestCase):
           source.slice(source.indexOf('const fields'), source.indexOf('export default')) +
           'return Pane({});');
         function rows() {
-          const pane = render((type, props)=>({type,...props}), ()=>({query:{}, report}));
+          const pane = render((type, props)=>({type,...props}), ()=>({query:{}, report, month:{}, week:{}}));
           return Object.fromEntries(pane.children.filter(x=>x.type==='div')
             .map(x=>[x.children[0],x.children[1].children]));
         }

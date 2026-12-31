@@ -1,5 +1,16 @@
 # Vibe Stock measurements
 
+## 0.18 development: Windows 11 / Hermes 1.1.2
+
+`bench_acp.py --startup --lead 3`, disk resume off, fresh interpreter per row, separate profiles, same development bridge, no inference. One observation each; load and cache state uncontrolled. No demonstrated prewarmed speedup across versions. Seconds from request (connect), from client construction (total), and separate teardown.
+
+| Stock | Prewarm | Connect | Total | Close |
+|---|---|---:|---:|---:|
+| 3.2.10 | off | 9.46 | 12.46 | 3.01 |
+| 3.2.4 | off | 10.36 | 13.36 | 1.92 |
+| 3.2.4 | on | 7.70 | 10.86 | 1.98 |
+| 3.2.10 | on | 7.77 | 10.82 | 3.02 |
+
 ## 0.17 development: startup latency
 
 Windows 11, Hermes 1.1.1, Vibe 3.2.4. `bench_acp.py --startup` with

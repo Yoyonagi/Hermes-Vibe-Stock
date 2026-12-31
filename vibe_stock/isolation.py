@@ -50,16 +50,47 @@ class _Workspace(TemporaryDirectory):
                 raise
         # Closing a Windows job initiates asynchronous descendant teardown.
         # Retry ONLY removal of the now-empty leaf, never recursive deletion.
-        for delay in (0.01, 0.02, 0.04, 0.08, 0.16, 0.32):
+        _release(self.name)
+
+
+def _release(path, identity=None):
+    for delay in (0, 0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.40, 0.50, 0.60):
+        if delay:
             time.sleep(delay)
-            try:
-                os.rmdir(self.name)
-                return
-            except FileNotFoundError:
-                return
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) != 32 or delay == 0.32:
-                    raise
+        if identity is not None and _identity(path, True) != identity:
+            raise RuntimeError("Private Vibe workspace changed")
+        try:
+            os.rmdir(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32 or delay == 0.60:
+                raise
+
+
+def valid_token(token):
+    return isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) is not None
+
+
+@contextmanager
+def session_workspace(profile: Path, token=None) -> Iterator[Path]:
+    """Recreate only an exclusive empty leaf, never adopt an existing path."""
+    if not profile.is_absolute() or not profile.is_dir():
+        raise RuntimeError("Missing absolute Vibe profile directory")
+    if token is None:
+        token = secrets.token_hex(16)
+    if not valid_token(token):
+        raise ValueError("Invalid Vibe workspace token")
+    cwd = profile.parent / f"acp-{token}"
+    cwd.mkdir(mode=0o700)
+    identity = _identity(cwd, True)
+    try:
+        check_workspace(profile, cwd)
+        _recover(profile)
+        yield cwd
+    finally:
+        _release(cwd, identity)
 
 
 @contextmanager

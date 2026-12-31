@@ -23,7 +23,7 @@ from agent.acp_openai_bridge import (
 from . import diagnostics, panel, resume, warm
 from .capabilities import model_capabilities, select_effort
 from .handoff import ExpiredRead, PendingRead
-from .isolation import agent_doc, check_workspace, isolated_workspace
+from .isolation import agent_doc, check_workspace, session_workspace
 
 
 def default_venv():
@@ -511,8 +511,8 @@ def _stop(proc):
 
 
 @contextmanager
-def transport(*, native=True):
-    with isolated_workspace(Path(child_env()["VIBE_HOME"])) as cwd:
+def transport(*, native=True, token=None):
+    with session_workspace(Path(child_env()["VIBE_HOME"]), token) as cwd:
         if not EXE.is_file():
             raise RuntimeError("Missing official Vibe ACP executable: " + str(EXE))
         proc = _spawn(
@@ -680,13 +680,16 @@ def _connect_meter():
     try:
         import hermes_cli
 
-        if getattr(hermes_cli, "__version__", None) not in ("1.0.7", "1.1.1"):
+        if getattr(hermes_cli, "__version__", None) not in ("1.0.7", "1.1.1", "1.1.2"):
             return
         from gateway import session_usage as gateway
 
         with _meter_lock:
             stats, render = gateway.usage_stats, gateway.tui_usage
-            from agent import context_breakdown as breakdown
+            try:
+                from agent.compaction import context_breakdown as breakdown
+            except ImportError:  # Hermes through 1.1.1
+                from agent import context_breakdown as breakdown
 
             # Check both gateway functions before installing even the Desktop hook.
             legacy = (
@@ -875,10 +878,17 @@ class Client(ACPClient):
     def connect(self, timeout, servers=None, *, resume_id=None):
         profile = Path(child_env()["VIBE_HOME"])
         doc = self.instructions
-        spare = take_spare() if doc else None
+        # Stock 3.2.10 checks the resolved cwd. A spare has its own new leaf;
+        # leave it available for a fresh session or pre-prompt fallback.
+        token = getattr(resume_id, "token", None)
+        if resume_id is not None and not token:
+            raise RuntimeError("Missing Vibe resume workspace token")
+        spare = take_spare() if doc and resume_id is None else None
         with spare[0] if spare else ExitStack() as stack:
             cwd, proc = (
-                spare[1] if spare else stack.enter_context(transport(native=bool(doc)))
+                spare[1]
+                if spare
+                else stack.enter_context(transport(native=bool(doc), token=token))
             )
             check_workspace(profile, cwd)
             guard = stack.enter_context(agent_doc(profile, doc)) if doc else None
@@ -904,13 +914,19 @@ class Client(ACPClient):
                 raise InterruptedError("Vibe read interrupted")
 
         self.validate_read = validate_read
+        from .native_requests import NativeApprovals, Requests, clarify, form_available
+
+        requests = Requests(self.cancelled)
         inbox = self.inbox = queue.SimpleQueue()
 
         def read():
             try:
                 for line in proc.stdout:
-                    inbox.put(json.loads(line))
+                    packet = json.loads(line)
+                    requests.observe(packet)
+                    inbox.put(packet)
             finally:
+                requests.close()
                 inbox.put(None)
 
         thread = threading.Thread(target=read, daemon=True)
@@ -923,19 +939,19 @@ class Client(ACPClient):
 
         seq = 0
 
-        def timed_approval(name, description):
+        def timed_input(callback, *args):
             # The Hermes gate owns its timeout. Pause only the time inside it,
             # not ACP processing, and never reset the remaining model budget.
             nonlocal deadline
             start = time.monotonic()
             try:
-                return ask(name, description)
+                return callback(*args)
             finally:
                 deadline += time.monotonic() - start
 
         def rpc(method, **params):
             nonlocal seq, deadline
-            approvals = ApprovalContext()
+            approvals = NativeApprovals()
             if method in ("session/new", "session/resume", "session/prompt"):
                 check_workspace(profile, cwd)
                 if guard:
@@ -967,21 +983,29 @@ class Client(ACPClient):
                         approvals.observe(update)
                         yield update
                 elif name and "id" in packet:
-                    if name == "session/request_permission":
-                        send(
-                            id=packet["id"],
-                            result={
-                                "outcome": approvals.decide(
-                                    packet["params"],
-                                    timed_approval,
-                                    cancelled=self.cancelled,
-                                )
-                                if method == "session/prompt"
-                                and packet["params"].get("sessionId")
-                                == params["sessionId"]
-                                else {"outcome": "cancelled"}
-                            },
+                    if name in ("session/request_permission", "elicitation/create"):
+                        data = packet.get("params")
+                        valid = (
+                            method == "session/prompt"
+                            and isinstance(data, dict)
+                            and data.get("sessionId") == params["sessionId"]
                         )
+
+                        def decide(event):
+                            if name == "elicitation/create":
+                                if not valid or not forms:
+                                    return {"action": "decline"}
+                                return timed_input(clarify, self, data, event)
+                            if not valid:
+                                return {"outcome": {"outcome": "cancelled"}}
+                            outcome = approvals.decide(
+                                data,
+                                lambda *args: timed_input(requests.approve, event, *args),
+                                cancelled=self.cancelled,
+                            )
+                            return {"outcome": outcome}
+
+                        requests.reply(packet, decide, send)
                     else:
                         send(
                             id=packet["id"],
@@ -1010,11 +1034,15 @@ class Client(ACPClient):
         try:
             if self.cancelled.is_set():
                 raise RuntimeError("Cancelled")
+            forms = form_available(self)
+            capabilities = {"session": {"compaction": {}}}
+            if forms:
+                capabilities["elicitation"] = {"form": {}}
             initialized = call(
                 "initialize",
                 protocolVersion=1,
-                clientCapabilities={"session": {"compaction": {}}},
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.17.0"},
+                clientCapabilities=capabilities,
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.18.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(
@@ -1101,6 +1129,12 @@ class Client(ACPClient):
                     if not tail:
                         item.owner = type(self)(acp_cwd=self._acp_cwd)
                     item.owner.request_model = model
+                    # Required/named calls must go through Hermes tool execution.
+                    item.owner.clarify_offered = choice in (None, "auto") and any(
+                        tool.get("type") == "function"
+                        and tool.get("function", {}).get("name") == "clarify"
+                        for tool in tools or ()
+                    )
                     bindings.enter_context(self.bound(item.owner))
                     bindings.enter_context(
                         (control or ManagedStream()).bind(item.owner)

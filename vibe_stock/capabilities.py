@@ -1,4 +1,4 @@
-"""Read Vibe 3.2.4 metadata only. ACP, never the cache, offers/selects IDs."""
+"""Read Vibe 3.2.10 metadata only. ACP, never the cache, offers/selects IDs."""
 
 import json
 from dataclasses import dataclass

@@ -33,6 +33,7 @@ class Routing(TestCase):
         a.reasoning_callback = thought.append
         a.stream_delta_callback = answer.append
         events = [
+            marker("message", "FIRST-"),
             marker("thought", "MARK-A"),
             marker("thought", "MARK-B"),
             marker("message", "ANSWER"),
@@ -46,10 +47,27 @@ class Routing(TestCase):
         ):
             response = call._call_chat_completions(call._start_stream_attempt())
         self.assertEqual("".join(thought), "MARK-AMARK-B")
-        self.assertEqual("".join(answer), "ANSWER")
+        self.assertEqual("".join(answer), "FIRST-ANSWER")
         msg = response.choices[0].message
-        self.assertEqual(msg.content, "ANSWER")
+        self.assertEqual(msg.content, "FIRST-ANSWER")
         self.assertEqual(msg.reasoning_content, "MARK-AMARK-B")
+
+    def test_native_form_scope(self):
+        class Opened(Exception):
+            pass
+
+        tool = {"type": "function", "function": {"name": "clarify", "parameters": {"type": "object"}}}
+        for tools, choice, expected in [([tool], "auto", True), ([], None, False),
+                                        ([tool], "none", False), ([tool], "required", False)]:
+            def start(item, *args):
+                self.assertIs(getattr(item.owner, "clarify_offered", False), expected)
+                raise Opened
+
+            with patch.object(warm.Lease, "start", start), self.assertRaises(Opened):
+                bridge.Client().chat.completions.create(
+                    model="mistral-5-0-nano", tools=tools, tool_choice=choice,
+                    messages=[{"role": "user", "content": "offline"}], stream=False,
+                )
 
     def test_late_thought(self):
         from vibe_stock.handoff import Handoff

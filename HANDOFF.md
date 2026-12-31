@@ -3,10 +3,19 @@
 Living notes for the next agent (or the owner) picking up this project.
 Update this file when the architecture, deployment, or next steps change.
 Do not put credentials, tokens, profiles, or personal data from the Hermes
-state in this repository. Current target: **Hermes 1.1.1 / Windows 11**, with
+state in this repository. Current target: **Hermes 1.1.2 / Windows 11**, with
 Linux/NAS paths tested separately on an older release.
 
-## Current working version: 0.17.0 candidate / panel 1.6.0
+## Current working version: 0.18.0-rc1 / panel 1.7.0
+
+Tested with unmodified Vibe 3.2.10 in a separate environment. A resume ticket
+recreates its private empty cwd by random token, never adopts an existing path.
+For live cross-process tests explicitly set HERMES_VIBE_STOCK_RESUME=1 in both
+processes, check exact transcript and disk_resumes=1, not just warm_hits.
+Live Flash passed exact cross-process recall and queued Hermes read_file with
+separate reasoning and answer callbacks. Desktop forms, withdrawal and status
+bar remain manual checks. No change to production profiles. The following
+older observations are historical.
 
 Native context: check `test_native_meter.py` on 1.1.1. Account for per-request clients, not just agent.client. Recheck renderer, cross-process settlement and plugin loading after Hermes upgrades.
 

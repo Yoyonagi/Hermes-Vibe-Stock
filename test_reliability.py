@@ -82,7 +82,7 @@ class Reliability(TestCase):
         ):
             runpy.run_path(str(path), run_name="__main__")
         command = run.call_args.args[0]
-        self.assertIn("mistral-vibe==3.2.4", command)
+        self.assertIn("mistral-vibe==3.2.10", command)
         self.assertIn("--force-reinstall", command)
 
     def test_long(self):

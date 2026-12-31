@@ -13,7 +13,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "3.2.4"
+VERSION = "3.2.10"
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "vibe_stock"
 
@@ -56,6 +56,7 @@ FILES = (
     "bridge.py",
     "warm.py",
     "handoff.py",
+    "native_requests.py",
     "__init__.py",
     "plugin.yaml",
 )
@@ -160,6 +161,13 @@ def _checked_files(folder):
     snapshot = {}
     for name in FILES:
         path = folder / name
+        # Only known older installations/backups predate native ACP requests.
+        if (name == "native_requests.py" and folder != SRC and not path.is_symlink()
+                and not path.exists() and not (folder / "plugin.yaml").is_symlink()
+                and (folder / "plugin.yaml").is_file()
+                and re.search(rb"(?m)^version: 0\.(?:[0-9]|1[0-7])\.[0-9]+\r?$",
+                              (folder / "plugin.yaml").read_bytes())):
+            continue
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Invalid provider file: {name}")
         data = path.read_bytes()

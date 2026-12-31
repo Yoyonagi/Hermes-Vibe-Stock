@@ -29,16 +29,42 @@ def _stamp(value):
 
 def allowance(home, *, now=None, threshold=20):
     data = _read(Path(home) / "quota_cache.json")
+    now = time.time() if now is None else now
+    probe = _read(Path(home) / "vibe-stock-allowance.json")
+    # The stock quota provider may only retain the monthly Vibe and API rows.
+    probe_time = _fetched(probe, now)
+    if probe_time > _fetched(data, now):
+        data = probe
+    monthly = _window(data, ("Vibe",), now, threshold)
+    labels = ("Vibe weekly", "Vibe week")
+    fallback = probe if monthly["state"] == "fresh" and probe_time and data is not probe else None
+    monthly["weekly"] = _window(data, labels, now, threshold, fallback=fallback)
+    return monthly
+
+
+def _fetched(data, now):
+    try:
+        fetched = _stamp(data.get("fetched_at"))
+        return fetched if fetched <= now else 0
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
+def _window(data, labels, now, threshold, *, fallback=None):
     unknown = {"state": "unavailable", "low": False, "remaining": None, "age": None}
     try:
         provider = data["providers"]["vibe"]
-        windows = [w for w in provider["windows"] if w["label"] == "Vibe"]
+        windows = [w for w in provider["windows"] if isinstance(w, dict) and w.get("label") in labels]
+        if not windows and fallback is not None:
+            if not all(isinstance(row, dict) and isinstance(row.get("label"), str)
+                       and row["label"].strip() for row in provider["windows"]):
+                return unknown
+            return _window(fallback, labels, now, threshold)
         if len(windows) != 1 or provider.get("unavailable_reason"):
             return unknown
         used = windows[0]["used_percent"]
         if type(used) not in (int, float) or not 0 <= used <= 100:
             return unknown
-        now = time.time() if now is None else now
         age = now - _stamp(data["fetched_at"])
         reset = windows[0].get("reset_at")
         if age < 0:
@@ -57,6 +83,7 @@ def allowance(home, *, now=None, threshold=20):
         "state": "fresh",
         "low": type(threshold) is int and 0 <= remaining <= threshold <= 100,
         "remaining": remaining,
+        "reset_at": datetime.fromisoformat(reset).isoformat() if reset else None,
         "age": int(age),
     }
 

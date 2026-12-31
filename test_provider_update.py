@@ -29,6 +29,23 @@ class ProviderUpdates(unittest.TestCase):
     def version(self):
         return (self.target / "bridge.py").read_text()
 
+    def test_legacy_roundtrip(self):
+        module = self.target / "native_requests.py"
+        module.unlink(missing_ok=True)
+        (self.target / "plugin.yaml").write_text(
+            "name: vibe-stock\nkind: model-provider\nversion: 0.16.0\n"
+        )
+        backup = install.replace_provider()
+        self.assertTrue(module.is_file())
+        install.replace_provider(backup.name)
+        self.assertFalse(module.exists())
+
+    def test_packaged_modules(self):
+        self.assertIn("native_requests.py", install.FILES)
+        (self.src / "native_requests.py").unlink()
+        with self.assertRaises(ValueError):
+            install.replace_provider()
+
     def test_roundtrip(self):
         backup = install.replace_provider()
         self.assertEqual(self.version(), "# new")

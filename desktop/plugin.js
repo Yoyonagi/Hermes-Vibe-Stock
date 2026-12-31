@@ -41,24 +41,35 @@ function useReport() {
   const report = scope && !query.isError && !query.isPlaceholderData ? query.data : null;
   const a = report?.allowance;
   const elapsed = Math.max(0, (Date.now() - (query.dataUpdatedAt || Date.now())) / 1000);
-  const fresh = a?.state === "fresh" && a.age >= 0 && a.age + elapsed <= 900 &&
-    Number.isFinite(a.remaining) && a.remaining >= 0 && a.remaining <= 100;
-  return {query, report, limit, fresh, low: fresh && a.low === true && a.remaining <= limit};
+  const windowStatus = w => {
+    const reset = typeof w?.reset_at === "string" ? Date.parse(w.reset_at) : NaN;
+    const fresh = w?.state === "fresh" && Number.isSafeInteger(w.age) && w.age >= 0 &&
+      w.age + elapsed <= 900 && (w.reset_at == null || reset > Date.now()) &&
+      Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 100;
+    const low = fresh && w.low === true && w.remaining <= limit;
+    const text = fresh ? `${low ? "Low · " : ""}${w.remaining.toFixed(2)}% left · cached ${Math.floor(w.age+elapsed)}s ago`
+      : !w || w.state === "unavailable" ? "Unavailable" : "Stale cache · warnings paused";
+    const timing = fresh && Number.isFinite(reset) ? ` · resets ${new Date(reset).toLocaleString()}`
+      : fresh && w === a.weekly && w.reset_at === null ? " · starts on next request" : "";
+    return {low, text:text+timing};
+  };
+  return {query, report, limit, month:windowStatus(a), week:windowStatus(a?.weekly)};
 }
 
 function Chip() {
-  const {report, low} = useReport();
+  const {report, month, week} = useReport();
   const c=report?.counts, used=c?.context_used, size=c?.context_size;
   const age=Date.now()/1000-report?.updated;
   const current=Number.isSafeInteger(report?.updated) && age>=0 && age<300;
   const info=[];
-  if (low) info.push(`Vibe low: ${report.allowance.remaining.toFixed(2)}% left`);
+  if (week.low) info.push(`Vibe weekly low: ${report.allowance.weekly.remaining.toFixed(2)}% left`);
+  if (month.low) info.push(`Vibe low: ${report.allowance.remaining.toFixed(2)}% left`);
   if (current && Number.isSafeInteger(used) && used>=0 && Number.isSafeInteger(size) && size>0)
     info.push(`Vibe last: ${(100*used/size).toFixed(1)}% ctx`);
   if (current && c?.last_compacted===1) info.push("Vibe compacted");
   const title="Latest Vibe turn in this profile, not necessarily this chat" +
     (current && Number.isSafeInteger(used) && Number.isSafeInteger(size) ? ` · ${used} / ${size} active tokens` : "");
-  return info.length ? jsx("span",{style:low?warning:undefined,title,children:info.join(" · ")}) : null;
+  return info.length ? jsx("span",{style:week.low || month.low ? warning:undefined,title,children:info.join(" · ")}) : null;
 }
 
 const fields = [
@@ -75,8 +86,7 @@ const fields = [
   ["Cache read (tokens)", "cached_read_tokens"], ["Cache write (tokens)", "cached_write_tokens"],
 ];
 function Pane({storage}) {
-  const {query, report, limit, fresh, low} = useReport();
-  const a = report?.allowance;
+  const {query, report, limit, month, week} = useReport();
   const c = report?.counts || {};
   const count = key => Number.isSafeInteger(c[key]) && c[key] >= 0 ? c[key] : null;
   const avg = (ms, n) => count(n) && count(ms) != null ? `${Math.round(c[ms]/c[n])} ms` : "—";
@@ -94,12 +104,11 @@ function Pane({storage}) {
     style:{display:"flex",justifyContent:"space-between",gap:12,paddingBlock:3},
     children:[label, jsx("strong", {children:value ?? "—"}, "value")],
   },label);
-  const status = !report ? (query.isFetching ? "Reading local cache…" : "No profile or companion unavailable")
-    : fresh ? `${low ? "Low · " : ""}${a.remaining.toFixed(2)}% left · cached ${a.age}s ago`
-    : a.state === "unavailable" ? "Allowance unavailable" : "Stale cache · warnings paused";
   return jsx("section", {style:{height:"100%",overflow:"auto",padding:14,fontSize:13,fontVariantNumeric:"tabular-nums"},children:[
     jsx("strong", {children:"Vibe allowance"},"head"),
-    jsx("p", {style:low ? warning : {}, children:status},"status"),
+    report ? jsx("p", {style:month.low ? warning : {}, children:`Monthly · ${month.text}`},"month")
+      : jsx("p", {children:query.isFetching ? "Reading local cache…" : "No profile or companion unavailable"},"status"),
+    report && jsx("p", {style:week.low ? warning : {}, children:`Weekly · ${week.text}`},"week"),
     jsx("label", {children:["Warn at or below ",jsx("select", {
       value:limit, onChange:e=>{
         const n = Number(e.target.value);

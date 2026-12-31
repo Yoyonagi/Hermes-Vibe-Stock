@@ -4,7 +4,10 @@ from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import patch
 
-from agent import context_breakdown as breakdown
+try:
+    from agent.compaction import context_breakdown as breakdown
+except ImportError:  # Hermes through 1.1.1
+    from agent import context_breakdown as breakdown
 from gateway import session_usage as gateway
 
 from vibe_stock import bridge, warm
@@ -43,7 +46,7 @@ class NativeMeter(TestCase):
 
     def test_foreign_renderer_leaves_all_hooks_untouched(self):
         import hermes_cli
-        self.enterContext(patch.object(hermes_cli, "__version__", "1.1.1"))
+        self.enterContext(patch.object(hermes_cli, "__version__", "1.1.2"))
         stats, compute = gateway.usage_stats, breakdown.compute_session_context_breakdown
         with patch.object(gateway, "tui_usage", lambda stats: stats):
             bridge._connect_meter()

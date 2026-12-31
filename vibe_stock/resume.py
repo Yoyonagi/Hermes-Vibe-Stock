@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from . import warm
+from .isolation import valid_token
 
 TTL = 24 * 3600
 LIMIT = 64
@@ -43,15 +44,26 @@ def scope(sid, profile, cwd, model, effort, tools, choice):
         return None, None
 
 
+class SessionId(str):
+    """Keep the local workspace token off the wire and bound to the live ID."""
+
+    def __new__(cls, value, token):
+        instance = super().__new__(cls, value)
+        instance.token = token
+        return instance
+
+
 def open_session(call, initialized, cwd, servers, resume_id=None):
     params = {"cwd": str(cwd), "mcpServers": servers or []}
     if resume_id is None:
-        return call("session/new", **params)
+        result = call("session/new", **params)
+        acp = SessionId(result["sessionId"], cwd.name.removeprefix("acp-"))
+        return dict(result, sessionId=acp)
     caps = initialized.get("agentCapabilities", {}).get("sessionCapabilities", {})
     if not isinstance(caps.get("resume"), dict):
         raise RuntimeError("ACP session resume unavailable")  # noqa: TRY004
     result = call("session/resume", sessionId=resume_id, **params)
-    # Vibe 3.2.4 ResumeSessionResponse omits sessionId; unlike session/load,
+    # Vibe 3.2.10 ResumeSessionResponse omits sessionId; unlike session/load,
     # this method never replays history as client-visible updates.
     if result.get("sessionId", resume_id) != resume_id or not result.get(
         "configOptions"
@@ -108,6 +120,8 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS tickets (
                 scope BLOB PRIMARY KEY, created INTEGER, acp TEXT UNIQUE, turns INTEGER,
                 n INTEGER, prefix BLOB, answer BLOB, ids BLOB, signatures BLOB) STRICT""")
+            if "token" not in {col[1] for col in db.execute("PRAGMA table_info(tickets)")}:
+                db.execute("ALTER TABLE tickets ADD COLUMN token TEXT")
             now = int(time.time())
             db.execute(
                 "DELETE FROM tickets WHERE created NOT BETWEEN ? AND ?",
@@ -121,8 +135,8 @@ class Store:
                 return
             with self._transaction() as (db, now):
                 db.execute(
-                    "INSERT OR REPLACE INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
-                    (self.key, now, acp, turns, *mark),
+                    "INSERT OR REPLACE INTO tickets VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (self.key, now, acp, turns, *mark, getattr(acp, "token", None)),
                 )
                 db.execute(
                     """DELETE FROM tickets WHERE rowid IN
@@ -137,18 +151,19 @@ class Store:
             with self._transaction() as (db, _):
                 row = db.execute(
                     """DELETE FROM tickets WHERE scope=?
-                    RETURNING acp, turns, n, prefix, answer, ids, signatures""",
+                    RETURNING acp, turns, n, prefix, answer, ids, signatures, token""",
                     (self.key,),
                 ).fetchone()
             # Commit the deletion BEFORE validation or ACP I/O. Never put it back.
             if (
                 row
-                and valid(row[0], row[2:], row[1])
+                and valid(row[0], row[2:-1], row[1])
+                and (row[-1] is None or valid_token(row[-1]))
                 and warm.summary_marker(messages) is None
             ):
-                tail = warm.delta(row[2:], messages)
+                tail = warm.delta(row[2:-1], messages)
                 if tail:
-                    return row[0], tail, row[1]
+                    return SessionId(row[0], row[-1]), tail, row[1]
         except (KeyError, *ERRORS):
             pass
         return None

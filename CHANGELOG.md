@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.18.0-rc1
+
+- Restore the matching isolated working directory for one-shot disk resumes.
+- Handle richer approvals, targeted cancellations and scoped ACP forms.
+- Add optional weekly allowance snapshots and warnings in panel 1.7.
+
+- Pin the official Vibe 3.2.10 client. See BENCHMARK.md for startup measurements.
+- Support the relocated context breakdown in Hermes 1.1.2; exercise split answers around reasoning through the streaming collector.
+
 ## 0.17.0 — candidate
 
 - Retire dead or expired spares even if the expiry timer stalls. Avoid waiting for old process cleanup while holding the spare lock.

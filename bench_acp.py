@@ -185,6 +185,8 @@ def live(args):
                 for k in ("cachedReadTokens", "inputTokens", "outputTokens")
             },
             "warm_hits": counts.get("warm_hits"),
+            "disk_resumes": counts.get("disk_resumes"),
+            "resume_fallbacks": counts.get("resume_fallbacks"),
         }
     finally:
         b.warm.drain()

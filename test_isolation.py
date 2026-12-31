@@ -40,6 +40,23 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(len(failures), 2)
         self.assertFalse(cwd.exists())
 
+    def test_slow_session_leaf_release(self):
+        workspace = runpy.run_path(str(MODULE))["session_workspace"]
+        error = PermissionError("still exiting")
+        error.winerror = 32
+        real = os.rmdir
+        attempts = []
+
+        def delayed(path):
+            attempts.append(path)
+            if len(attempts) <= 8:
+                raise error
+            real(path)
+
+        with patch("time.sleep"), patch("os.rmdir", delayed), workspace(self.profile) as cwd:
+            self.assertTrue(cwd.is_dir())
+        self.assertFalse(cwd.exists())
+
     def test_access_denied_not_retried(self):
         error = PermissionError("access denied")
         error.winerror = 5
