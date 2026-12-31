@@ -6,7 +6,7 @@ Do not put credentials, tokens, profiles, or personal data from the Hermes
 state in this repository. Current target: **Hermes 1.1.2 / Windows 11**, with
 Linux/NAS paths tested separately on an older release.
 
-## Current working version: 0.21.0-rc1 / panel 1.8.0
+## Current working version: 0.22.0-rc1 / panel 1.9.0
 
 See README for opt-in picker prediction, history references and auto parking.
 Use `bench_efficiency.py` for payload counts and `--picker` for real handshake

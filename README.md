@@ -5,7 +5,7 @@ over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while usin
 the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
 committed.
 
-0.21.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+0.22.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
 [`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
@@ -124,7 +124,9 @@ and Desktop afterwards. Never interrupt a swap: ordinary exceptions trigger
 restoration but a power loss or process kill is not transactional. The updater
 leaves the login profile in place. Use separate environments per profile.
 
-## Operation (0.21.0)
+## Operation (0.22.0)
+
+Panel 1.9 shows the focused chat’s last completed provider turn: cold, warm, restored or failed, plus compaction, first visible answer latency and output per second of provider time when reported. This is not streaming generation speed or per-chat billing. Requires both provider and panel updates; older snapshots keep their existing totals. A tool-only or failed turn clears missing measurements instead of showing the preceding answer. A parked read can span two provider turns; the rate includes the earlier segment but excludes the intervening host wait.
 
 ```text
 Hermes request -> session scope + transcript check

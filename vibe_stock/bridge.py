@@ -1154,7 +1154,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities=capabilities,
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.21.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.22.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(

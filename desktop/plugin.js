@@ -131,6 +131,12 @@ function Pane({storage}) {
   const turns = count("turns"), hits = count("warm_hits");
   const used = count("context_used"), size = count("context_size");
   const output = count("rate_output_tokens"), elapsed = count("rate_elapsed_ms");
+  const last = ["last_cold_starts", "last_live_reuses", "last_disk_resumes"].map(count);
+  const failed = count("last_errors");
+  const route = failed === 1 ? "Failed" : failed === 0 && last.every(n=>n===0 || n===1) &&
+    last.filter(Boolean).length===1 ? ["Cold", "Warm", "Restored"][last.indexOf(1)] : null;
+  const ms = key => count(key) == null ? null : `${count(key)} ms`;
+  const duration = count("last_rate_elapsed_ms"), tokens = count("last_rate_output_tokens");
   const row = (label, value) => jsx("div", {
     style:{display:"flex",justifyContent:"space-between",gap:12,paddingBlock:3},
     children:[label, jsx("strong", {children:value ?? "—"}, "value")],
@@ -149,6 +155,13 @@ function Pane({storage}) {
     jsx("p", {children:jsx("button", {disabled:query.isFetching, onClick:()=>query.refetch(), children:"Reread local files"})},"reload"),
     jsx("strong", {children:"Vibe activity · this chat"},"session"),
     jsx("p", {children:count("turns") ? (Number.isSafeInteger(report.updated) ? new Date(report.updated*1000).toLocaleString() : "Time unavailable") : "No matching conversation data available"},"stamp"),
+    ...(turns && route ? [jsx("section", {style:{borderLeft:"3px solid currentColor",paddingInline:10,marginBlock:12},children:[
+      jsx("strong", {children:`Last turn · ${route}${c.last_compacted===1 && !failed ? " · Compacted" : ""}`},"route"),
+      row("First answer",failed ? null : ms("last_first_answer_ms")),
+      row("Turn time",ms("last_latency_ms")),
+      row("Output / provider time",!failed && duration && tokens!=null ? `${(1000*tokens/duration).toFixed(1)} tokens/s` : null),
+      jsx("small",{children:"Completed provider turn. Rate includes startup and reasoning, not time waiting for approval."},"note"),
+    ]},"latest")] : []),
     ...fields.map(([label,key])=>row(label,metric(key))),
     row("Mean turn",avg("latency_ms","turns")),row("Mean first chunk",avg("first_chunk_ms","first_chunks")),
     row("Mean setup",avg("setup_ms","setup_samples")),

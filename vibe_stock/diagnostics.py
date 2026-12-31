@@ -208,6 +208,19 @@ class Turn:
                 previous = marker
             _sessions[self.key] = totals, previous
             totals.update(self.counts)
+            # Replace gauges, never accumulate them. Missing reports must not
+            # carry the preceding answer or throughput into a tool-only turn.
+            for field in ("cold_starts", "live_reuses", "disk_resumes", "errors", "latency_ms"):
+                totals["last_" + field] = self.counts[field]
+            for field, measured in (
+                ("first_answer_ms", self.counts["first_answers"]),
+                ("rate_elapsed_ms", self.counts["rate_elapsed_ms"]),
+                ("rate_output_tokens", self.counts["rate_elapsed_ms"]),
+            ):
+                if measured and not failed:
+                    totals["last_" + field] = self.counts[field]
+                else:
+                    totals.pop("last_" + field, None)
             if self.counts["input_reports"]:
                 totals["last_input_tokens"] = self.counts["input_tokens"]
             else:

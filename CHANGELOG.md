@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.0-rc1
+
+Panel 1.9 shows the focused chat’s last completed provider turn: cold, warm, restored or failed, plus compaction, first visible answer latency and output per second of provider time when reported. This is not streaming generation speed or per-chat billing. Requires both provider and panel updates; older snapshots keep their existing totals.
+
 ## 0.21.0-rc1
 
 - Retry a quiet local ACP session/new receive timeout once on a fresh process, before any prompt. No prompt or action replay. Startup may take two timeout windows plus cleanup.
