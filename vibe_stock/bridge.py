@@ -874,6 +874,25 @@ def _connect_meter():
         logging.getLogger(__name__).debug("Native meter unavailable", exc_info=True)
 
 
+def _local_handoff(servers):
+    # Only the inert, loopback Handoff created by warm._open is replayable.
+    if not servers:
+        return True
+    if not isinstance(servers, (list, tuple)) or len(servers) != 1:
+        return False
+    server = servers[0]
+    return (
+        isinstance(server, dict)
+        and server.get("type") == "http"
+        and server.get("name") == "hermes"
+        and re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/mcp", str(server.get("url"))) is not None
+    )
+
+
+class _NewSessionTimeout(TimeoutError):
+    """Local ACP receive deadline, not a transport or remote error."""
+
+
 class Client(ACPClient):
     # Base close() drains the active set via this hook, including direct
     # connections with no bound owner. Release the tree, not just its root.
@@ -945,19 +964,30 @@ class Client(ACPClient):
         token = getattr(resume_id, "token", None)
         if resume_id is not None and not token:
             raise RuntimeError("Missing Vibe resume workspace token")
-        spare = take_spare() if doc and resume_id is None else None
-        with spare[0] if spare else ExitStack() as stack:
-            cwd, proc = (
-                spare[1]
-                if spare
-                else stack.enter_context(transport(native=bool(doc), token=token))
-            )
-            check_workspace(profile, cwd)
-            guard = stack.enter_context(agent_doc(profile, doc)) if doc else None
-            with self._connect_isolated(
-                timeout, servers, profile, cwd, proc, resume_id=resume_id, guard=guard
-            ) as connection:
+        for attempt in range(2):
+            if self.cancelled.is_set() or self.is_closed:
+                raise RuntimeError("Cancelled or client closed")
+            spare = take_spare() if not attempt and doc and resume_id is None else None
+            with spare[0] if spare else ExitStack() as stack:
+                cwd, proc = (
+                    spare[1]
+                    if spare
+                    else stack.enter_context(transport(native=bool(doc), token=token))
+                )
+                check_workspace(profile, cwd)
+                guard = stack.enter_context(agent_doc(profile, doc)) if doc else None
+                startup = self._connect_isolated(
+                    timeout, servers, profile, cwd, proc, resume_id=resume_id, guard=guard
+                )
+                # Only entry is retriable. Unwind the entire stack before respawning.
+                try:
+                    connection = stack.enter_context(startup)
+                except _NewSessionTimeout:
+                    if attempt or resume_id is not None or not _local_handoff(servers):
+                        raise
+                    continue
                 yield connection
+                return
 
     @contextmanager
     def _connect_isolated(
@@ -1000,6 +1030,7 @@ class Client(ACPClient):
             print(json.dumps(dict(jsonrpc="2.0", **data)), file=proc.stdin, flush=True)
 
         seq = 0
+        startup_quiet = True
 
         def timed_input(callback, *args):
             # The Hermes gate owns its timeout. Pause only the time inside it,
@@ -1012,7 +1043,7 @@ class Client(ACPClient):
                 deadline += time.monotonic() - start
 
         def rpc(method, **params):
-            nonlocal seq, deadline
+            nonlocal seq, deadline, startup_quiet
             approvals = NativeApprovals()
             if method in ("session/new", "session/resume", "session/prompt"):
                 check_workspace(profile, cwd)
@@ -1037,8 +1068,13 @@ class Client(ACPClient):
                         deadline += 120
                         extended = True
                         continue
+                    if method == "session/new" and startup_quiet:
+                        raise _NewSessionTimeout("Vibe timed out in session/new") from None
                     detail = " during native compaction" if compacting else ""
                     raise TimeoutError("Vibe timed out in " + method + detail) from None
+                # Even a declined request or tool update disqualifies this startup.
+                if isinstance(packet, PendingRead) or (packet and packet.get("method")):
+                    startup_quiet = False
                 if isinstance(packet, PendingRead):
                     yield packet
                     deadline = time.monotonic() + getattr(self, "turn_timeout", timeout)
@@ -1118,7 +1154,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities=capabilities,
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.20.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.21.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(

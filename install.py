@@ -235,19 +235,56 @@ def replace_provider(restore=None):
 
 
 @contextmanager
-def _installation_lock():
+def _installation_lock(*, recovering=False):
     backups = HOME / "vibe-stock-backups"
     if backups.is_symlink() or backups.is_junction():
         raise ValueError("Refusing redirected backup directory")
     backups.mkdir(mode=0o700, exist_ok=True)
-    path = backups / ".bundle-lock"
-    lock = path.open("x")  # Fail on contention; never remove another writer's lock.
+    # This inode stays put across marker creation, stale recovery and unlink.
+    # The kernel releases ownership on process exit; never guess from lock age.
+    guard = backups / ".bundle-guard"
+    if guard.is_symlink() or guard.is_junction() or (
+        guard.exists() and (not guard.is_file() or guard.stat().st_nlink != 1)
+    ):
+        raise ValueError("Invalid installation guard")
+    with guard.open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise FileExistsError("Installer active or guard unavailable; retry later") from exc
+        with _transaction_marker(backups / ".bundle-lock", recovering) as lock:
+            yield lock
+
+
+@contextmanager
+def _transaction_marker(path, recovering):
+    if recovering and (path.is_symlink() or path.is_junction() or not path.is_file()
+                       or path.stat().st_nlink != 1):
+        raise ValueError("Missing or redirected transaction lock; inspect backups manually")
     try:
-        yield
+        lock = path.open("rb" if recovering else "xb")
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"Installation lock: {path}. After installers exit, use --recover-all ID "
+            "for an interrupted bundle (ID in lock); otherwise inspect manually."
+        ) from exc
+    cleanup = not recovering
+    try:
+        yield lock
+        cleanup = True
     finally:
         try:
             lock.close()
-            path.unlink()
+            if cleanup:
+                path.unlink()
         except OSError:
             # Cleanup must not mask a committed rollback ID or swap failure.
             try:
@@ -341,16 +378,19 @@ def main(argv=None):
     mode.add_argument("--update-all", action="store_true",
                       help="Update existing runtime to pin, provider and installed panel together")
     mode.add_argument("--rollback-all", metavar="ID", help="Restore a verified bundle backup")
+    mode.add_argument("--recover-all", metavar="ID",
+                      help="Finalize a verified interrupted bundle swap; do not reinstall")
     p.add_argument("--wheelhouse", type=Path, help="Use only local wheels for --update-all")
     args = p.parse_args(argv)
     if args.wheelhouse is not None and not args.update_all:
         p.error("--wheelhouse requires --update-all")
-    if args.update_all or args.rollback_all is not None:
+    if args.update_all or args.rollback_all is not None or args.recover_all is not None:
         if sys.version_info < (3, 12):
             raise SystemExit("Use Python 3.12 or newer")
         from bundle_update import update
 
-        saved = update(sys.modules[__name__], args.rollback_all, args.wheelhouse)
+        saved = update(sys.modules[__name__], args.rollback_all, args.wheelhouse,
+                       recover=args.recover_all)
         if saved:
             print("Verified bundle. Rollback ID:", saved)
             print("Reload vibe-stock and any installed Desktop panel.")

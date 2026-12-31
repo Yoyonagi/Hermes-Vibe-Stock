@@ -115,9 +115,14 @@ def _stash(folder, dest):
             (folder / name).rename(dest / name)
 
 
-def update(app, restore=None, wheelhouse=None):
+def update(app, restore=None, wheelhouse=None, *, recover=None):
+    if recover is not None and (restore is not None or wheelhouse is not None
+                                or not re.fullmatch(r"bundle-[0-9a-f]{32}", recover)):
+        raise ValueError("Expected a local recovery ID only")
     if restore is not None and not re.fullmatch(r"bundle-[0-9a-f]{32}", restore):
         raise ValueError("Expected a local bundle backup ID")
+    _local(app.HOME)
+    _local(app.VENV.absolute().parent)
     backups = _local(app.HOME / "vibe-stock-backups")
     plugins = _local(app.HOME / "plugins")
     venv = _local(app.VENV.absolute())
@@ -132,8 +137,48 @@ def update(app, restore=None, wheelhouse=None):
     for name in RUNTIME:
         if name != "lib64":
             _local(venv / name)
-    with app._installation_lock():
-        return _transaction(app, restore, wheelhouse, backups, plugins, venv)
+    with app._installation_lock(recovering=recover is not None) as lock:
+        if recover is not None:
+            try:
+                return _recover(app, recover, backups, plugins, venv, lock)
+            except (OSError, ValueError, SyntaxError, KeyError, TypeError) as exc:
+                raise ValueError(f"Incomplete or changed bundle {recover}: {exc}. "
+                                 "Keep the lock and backups; inspect manually before retrying.") from exc
+        return _transaction(app, restore, wheelhouse, backups, plugins, venv, lock)
+
+
+def _seal(ident, payload, venv):
+    return f"{ident} {hashlib.sha256(payload).hexdigest()} {_runtime_hash(venv)}".encode()
+
+
+def _recover(app, ident, backups, plugins, venv, lock):
+    saved = _local(backups / ident)
+    pending = _local(saved / "pending.json")
+    final = _local(saved / "bundle.json")
+    if pending.exists() == final.exists():
+        raise ValueError("Expected exactly one rollback record")
+    metadata = pending if pending.exists() else final
+    if not metadata.is_file() or metadata.stat().st_nlink != 1:
+        raise ValueError("Invalid rollback record")
+    payload = metadata.read_bytes()
+    if lock.read() != _seal(ident, payload, venv):
+        raise ValueError("Transaction, metadata or installed runtime mismatch")
+    record = json.loads(payload)
+    if record["path"] != str(venv.resolve()):
+        raise ValueError("Different Vibe environment")
+    checks = {"vibe-stock": app._checked_files}
+    if _local(plugins / "vibe-panel").exists():
+        checks["vibe-panel"] = app._panel_files
+    for folder, field in ((plugins, "installed"), (saved, "files")):
+        if {k: _hash(check(folder / k)) for k, check in checks.items()} != record[field]:
+            raise ValueError(f"Plugin mismatch in {folder}")
+    if record["version"] != record["pin"]:
+        runtime = _local(venv.parent / ("." + ident))
+        if _runtime_hash(runtime) != record["runtime"]:
+            raise ValueError("Runtime backup changed")
+    if pending.exists():
+        _publish(pending, payload)
+    return ident
 
 
 class _Stage(tempfile.TemporaryDirectory):
@@ -147,7 +192,14 @@ class _Stage(tempfile.TemporaryDirectory):
         return False
 
 
-def _transaction(app, restore, wheelhouse, backups, plugins, venv):
+def _publish(pending, payload):
+    final = pending.with_name("bundle.json")
+    if os.path.lexists(final) or _local(pending).read_bytes() != payload:
+        raise ValueError("Rollback metadata changed")
+    pending.rename(final)
+
+
+def _transaction(app, restore, wheelhouse, backups, plugins, venv, lock):
     ident = "bundle-" + uuid.uuid4().hex
     saved = backups / ident
     runtime = venv.parent / ("." + ident)
@@ -206,13 +258,24 @@ def _transaction(app, restore, wheelhouse, backups, plugins, venv):
             )
             _build(app, stage / "probe", wheels, options)
         saved.mkdir(mode=0o700)
+        if pin != old_version:
+            record["runtime"] = _runtime_hash(venv)
+        pending = saved / "pending.json"
+        payload = json.dumps(record).encode()
+        with pending.open("xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _local(pending).read_bytes() != payload:
+            raise RuntimeError("Invalid pending rollback record")
         with ExitStack() as undo:
             if pin != old_version:
                 runtime.mkdir(mode=0o700)
                 for name in RUNTIME:
                     if os.path.lexists(venv / name):
                         _move(undo, venv / name, runtime / name)
-                record["runtime"] = _runtime_hash(runtime)
+                if _runtime_hash(runtime) != record["runtime"]:
+                    raise RuntimeError("Runtime changed during staging")
                 if restore:
                     for name in RUNTIME:
                         if os.path.lexists(source / name):
@@ -227,6 +290,11 @@ def _transaction(app, restore, wheelhouse, backups, plugins, venv):
                     failed.mkdir()
                     undo.callback(_stash, venv, failed)
                     _build(app, venv, wheels)
+            # Bind the rollback record and verified destination runtime to this
+            # transaction before touching plugins. Recovery runs no target code.
+            lock.write(_seal(ident, payload, venv))
+            lock.flush()
+            os.fsync(lock.fileno())
             for key, check in checks.items():
                 target = plugins / key
                 _move(undo, target, saved / key)
@@ -235,6 +303,6 @@ def _transaction(app, restore, wheelhouse, backups, plugins, venv):
                 _move(undo, stage / key, target)
                 if check(target) != requested[key]:
                     raise RuntimeError("Installed plugin verification failed")
-            (saved / "bundle.json").write_text(json.dumps(record), encoding="utf8")
+            _publish(pending, payload)
             undo.pop_all()
     return ident

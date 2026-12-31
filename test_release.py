@@ -20,8 +20,8 @@ class Release(unittest.TestCase):
         root = Path(__file__).parent
         for name in ("bridge.py", "handoff.py"):
             text = (root / "vibe_stock" / name).read_text(encoding="utf8")
-            self.assertTrue('"version": "0.20.0"' in text, name)
-        for folder, version in (("vibe_stock", "0.20.0"), ("desktop", "1.8.0")):
+            self.assertTrue('"version": "0.21.0"' in text, name)
+        for folder, version in (("vibe_stock", "0.21.0"), ("desktop", "1.8.0")):
             lines = (root / folder / "plugin.yaml").read_text().splitlines()
             self.assertIn("version: " + version, lines)
 

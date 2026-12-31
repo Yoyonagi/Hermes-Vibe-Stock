@@ -5,7 +5,7 @@ over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while usin
 the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
 committed.
 
-0.20.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+0.21.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
 [`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
@@ -96,6 +96,22 @@ Check both PAYG flags and never enable API key fallback for this plugin.
 
 Run `python verify.py` on a trusted checkout first. With provider sessions idle, run `python install.py --update-provider`. It stages and verifies just the provider, saves the previous directory under `HERMES_HOME/vibe-stock-backups`, and prints an ID. Restore with `python install.py --rollback-provider ID`. Ordinary swap errors attempt restoration; do not interrupt the two renames. No CLI, login profile, panel or default model changes. Reload with `hermes plugins disable vibe-stock` then `hermes plugins enable vibe-stock --no-allow-tool-override`. Check `hermes plugins show vibe-stock`. `python verify.py --installed` compares against the current checkout, not a rolled-back version.
 
+## Startup and interrupted updates (0.21)
+
+A local receive timeout during a quiet `session/new` gets one fresh process
+attempt. This can add a second timeout window plus cleanup. A prompt, resume,
+observed server request or update does not qualify. No automatic model switch.
+
+If a 0.21 bundle installer was killed **after** swapping all files, close Vibe,
+confirm the installer has stopped and keep the lock and both backups. Read the
+first field (bundle ID) of `vibe-stock-backups/.bundle-lock` in the same Hermes
+home. With the original checkout and paths, run `python install.py --recover-all
+bundle-ID` using that ID, then `python install.py --check` for the installed
+version. Recovery verifies the runtime and plugin files and finalizes rollback
+metadata; it does not revert the update. A missing ID, partial swap, changed
+files or older transaction needs manual inspection. Do not delete the lock to
+force a retry. The empty `.bundle-guard` is persistent and normal.
+
 ## Bundle upgrade (existing installation)
 
 Close all Vibe sessions first. Run from a trusted checkout using Python outside
@@ -108,7 +124,7 @@ and Desktop afterwards. Never interrupt a swap: ordinary exceptions trigger
 restoration but a power loss or process kill is not transactional. The updater
 leaves the login profile in place. Use separate environments per profile.
 
-## Operation (0.20.0)
+## Operation (0.21.0)
 
 ```text
 Hermes request -> session scope + transcript check

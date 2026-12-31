@@ -1,5 +1,23 @@
 # Vibe Stock measurements
 
+## 0.21 audit — 0.20 RC1 provider on Windows, Hermes 1.1.2 / stock 3.2.10
+
+Live Flash, synthetic content only. One sample per condition; not a controlled
+speed comparison. `bench_acp.py --live-conversation` seeds 50 exchanges and
+checks recall on up to three billable prompts. All three exact; first answer
+chunk after 7.03 s cold, 0.71 and 1.32 s warm (two warm hits, no disk resumes).
+Includes client creation; excludes billing checks. Input tokens: 7239, 7322,
+7400. Warm reuse is not evidence that the whole context is free.
+
+Separate `--live --ticket` / `--follow` fresh processes with resume enabled:
+10.71 and 9.33 s to answer, both exact, one disk resume without fallback.
+`bench_read.py --live queued --pair` vs `--live parked --pair`, 47 tools:
+37,878 vs 29,418 reported input tokens, two ACP prompts vs one. Both returned
+the two fixture codes exactly. Summed turn times excluding the intervening
+billing check were 12.97 and 13.05 s. No speed win established; keep parking
+opt-in. Subscription usage increased, API usage stayed zero and PAYG was off.
+
+
 ## 0.20 development — Hermes 1.1.2 / stock 3.2.10 Windows
 
 `bench_efficiency.py` on a local tool catalog: compact MCP response encoding

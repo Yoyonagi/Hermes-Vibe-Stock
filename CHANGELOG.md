@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.21.0-rc1
+
+- Retry a quiet local ACP session/new receive timeout once on a fresh process, before any prompt. No prompt or action replay. Startup may take two timeout windows plus cleanup.
+- Prepare rollback metadata before swapping and support explicit recovery of a completed swap interrupted before finalization. Partial swaps still require manual inspection.
+- Add a three-turn live conversation benchmark with subscription checks. No change to tool schemas, model defaults or the stock 3.2.10 pin.
+
 ## 0.20.0-rc1
 
 - Add opt-in picker prediction, repeated-output references and adaptive local read parking.

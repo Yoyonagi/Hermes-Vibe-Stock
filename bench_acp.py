@@ -82,6 +82,87 @@ def handshake(lead):
     return breakdown(start, created, request, stamps[0], ready, closed)
 
 
+def conversation(turn, code):
+    """Stop on any wrong answer, never publish model text or fixture values."""
+    messages = fixture()
+    messages[1]["content"] = f"Remember project code {code}."
+    messages[2]["content"] = "Noted."
+    report = []
+    for question in ("What was the project code?", "Repeat the code.",
+                     "What code did I give at the start?"):
+        messages[-1]["content"] = question + " Reply with only the exact code."
+        answer, first, elapsed, usage = turn(messages)
+        exact = answer == code
+        report.append({"exact": exact, "answer_s": first, "total_s": elapsed,
+                       "input_tokens": usage.get("inputTokens"),
+                       "output_tokens": usage.get("outputTokens")})
+        if not exact:
+            break
+        messages.extend([{"role": "assistant", "content": answer},
+                         {"role": "user", "content": ""}])
+    return report
+
+
+def allowance(raw):
+    subscription, budgets = map(json.loads, raw.strip().splitlines())
+    vibe, api = budgets["vibe_budget"], budgets["api_budget"]
+    if (subscription["vibe_payg_enabled"] is not False
+            or subscription.get("api_payg_enabled", False) is not False
+            or any(row["payg_enabled"] is not False for row in (vibe, api))
+            or api["usage_percentage"] != 0 or not 0 <= vibe["usage_percentage"] < 99):
+        raise RuntimeError("Unexpected billing state; stopped")
+    return vibe["usage_percentage"]
+
+
+def live_conversation():
+    import os
+    import subprocess
+    from uuid import uuid4
+    from gateway.session_context import _SESSION_ID
+    from install import PY, ROOT, VENV
+
+    def meter():
+        return allowance(subprocess.check_output(
+            [str(PY), str(ROOT / "usage.py")], cwd=ROOT, timeout=40,
+            env=dict(os.environ, VIBE_HOME=str(VENV / "profile"), PYTHONPATH=""),
+            text=True, stderr=subprocess.DEVNULL))
+
+    previous = meter()
+    sid = "conversation-bench-" + str(uuid4())
+    token = _SESSION_ID.set(sid)
+
+    def turn(messages):
+        nonlocal previous
+        parts, first, usage = [], None, {}
+        start = clock()
+        client = profile.create_client(acp_cwd=None)
+        for event in client.events("mistral-5-0-flash", messages, "low", 90, [], None,
+                                   stream_tool_text=True):
+            if event["sessionUpdate"] == "agent_message_chunk":
+                content = event.get("content")
+                if isinstance(content, dict) and content.get("text"):
+                    if first is None:
+                        first = clock() - start
+                    parts.append(content["text"])
+            elif event["sessionUpdate"] == "done":
+                usage = event["result"].get("usage") or {}
+        elapsed = clock() - start
+        current = meter()
+        if current <= previous:
+            raise RuntimeError("No subscription change; stopped")
+        previous = current
+        return "".join(parts).strip(), first, elapsed, usage
+
+    try:
+        report = conversation(turn, uuid4().hex[:10])
+        stats = b.diagnostics.snapshot(sid)
+        return {"turns": report, "warm_hits": stats.get("warm_hits", 0),
+                "disk_resumes": stats.get("disk_resumes", 0)}
+    finally:
+        _SESSION_ID.reset(token)
+        b.warm.drain()
+
+
 def live(args):
     from uuid import UUID, uuid4
 
@@ -198,6 +279,8 @@ def main():
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--startup", action="store_true")
     modes.add_argument("--live", action="store_true")
+    modes.add_argument("--live-conversation", action="store_true",
+                       help="Up to three billable Flash turns on synthetic history")
     p.add_argument("--lead", type=float, default=0)
     p.add_argument("--model", default="mistral-5-0-flash")
     p.add_argument("--ticket")
@@ -206,7 +289,11 @@ def main():
     args = p.parse_args()
     if args.follow and (not args.ticket or args.tool):
         p.error("follow requires a matching --ticket and no --tool")
-    if args.live:
+    if args.live_conversation:
+        if args.ticket or args.tool or args.lead or args.model != "mistral-5-0-flash":
+            p.error("--live-conversation accepts no overrides")
+        result = live_conversation()
+    elif args.live:
         result = live(args)
     elif args.startup:
         result = handshake(args.lead)

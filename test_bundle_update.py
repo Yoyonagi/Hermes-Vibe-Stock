@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -210,6 +211,127 @@ class BundleTest(unittest.TestCase):
         for action in (install.replace_panel, install.replace_provider):
             with self.assertRaises(FileExistsError):
                 action()
+
+    def test_verified_record_before_first_move(self):
+        import bundle_update
+
+        self.runtime()
+        move = bundle_update._move
+        expected = bundle_update._runtime_hash(self.venv)
+        records = []
+
+        def observe(stack, src, dest):
+            if src == self.cfg:
+                backups = install.HOME / "vibe-stock-backups"
+                records.extend(json.loads(p.read_bytes()) for p in backups.glob("bundle-*/pending.json"))
+            move(stack, src, dest)
+
+        with patch.object(bundle_update, "_move", observe):
+            ident = self.command(self.args)
+        final = install.HOME / "vibe-stock-backups" / ident / "bundle.json"
+        self.assertEqual(records, [json.loads(final.read_bytes())])
+        self.assertEqual(records[0]["runtime"], expected)
+
+    def interrupt(self):
+        self.runtime()
+        self.marker = self.venv / "profile/untouched"
+        self.marker.parent.mkdir()
+        self.marker.write_bytes(b"opaque")
+        child = """
+import os, sys
+from pathlib import Path
+import install, bundle_update
+install.HOME, install.SRC, install.VENV = map(Path, sys.argv[1:])
+install.TARGET = install.HOME / 'plugins/vibe-stock'
+def build(app, folder, *args):
+    folder.mkdir(exist_ok=True)
+    (folder / 'pyvenv.cfg').write_text('new')
+bundle_update._verify = lambda *args: '1.0'
+bundle_update._build = build
+bundle_update._publish = lambda *args: os._exit(73)
+install.main(['--update-all', '--wheelhouse', str(install.HOME / 'wheels')])
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", child, install.HOME,
+                                 install.SRC, self.venv], cwd=install.ROOT, timeout=30)
+        self.assertEqual(result.returncode, 73)
+        self.backups = install.HOME / "vibe-stock-backups"
+        self.lock = self.backups / ".bundle-lock"
+        self.saved, = self.backups.glob("bundle-*")
+        self.recover = ["--recover-all", self.saved.name]
+        self.assertTrue(self.lock.exists())
+        self.assertFalse((self.saved / "bundle.json").exists())
+
+    def test_interrupted_publish_recover_and_rollback(self):
+        self.interrupt()
+        self.assertEqual(self.command(self.recover), self.saved.name)
+        self.assertFalse(self.lock.exists())
+        self.assertTrue((self.saved / "bundle.json").exists())
+        self.assertEqual(self.cfg.read_text(), "new")
+        with patch("bundle_update._verify", side_effect=[install.VERSION, "1.0"]):
+            self.command(["--rollback-all", self.saved.name])
+        self.assertEqual(self.cfg.read_text(), "old")
+        self.assertEqual((self.provider / "bridge.py").read_text(), "# old")
+        self.assertEqual((self.panel / "panel.py").read_text(), "# prior")
+        self.assertEqual(self.marker.read_bytes(), b"opaque")
+
+    def test_active_writer_blocks_recovery(self):
+        import bundle_update
+
+        self.runtime()
+        publish = bundle_update._publish
+
+        def contend(path, payload):
+            with patch.object(bundle_update, "_publish", publish), self.assertRaisesRegex(FileExistsError, "active"):
+                self.command(["--recover-all", path.parent.name])
+            publish(path, payload)
+
+        with patch.object(bundle_update, "_publish", contend):
+            self.command(self.args)
+
+    def test_recovery_refuses_ambiguous_or_redirected_state(self):
+        self.interrupt()
+        pending = self.saved / "pending.json"
+        runtime = self.venv.parent / ("." + self.saved.name)
+        with self.assertRaisesRegex(FileExistsError, "--recover-all"):
+            self.command(self.args)
+        for path in (pending, self.lock, self.cfg, runtime / "pyvenv.cfg",
+                     self.provider / "bridge.py", self.saved / "vibe-panel/panel.py"):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                with self.assertRaisesRegex(ValueError, "inspect manually"):
+                    self.command(self.recover)
+                self.assertEqual(path.read_bytes(), original + b" ")
+                path.write_bytes(original)
+        self.panel.rename(install.HOME / "partial")
+        with self.assertRaisesRegex(ValueError, "inspect manually"):
+            self.command(self.recover)
+        (install.HOME / "partial").rename(self.panel)
+        (install.HOME / "alias").hardlink_to(pending)
+        with self.assertRaisesRegex(ValueError, "inspect manually"):
+            self.command(self.recover)
+        self.assertTrue(self.lock.exists())
+        self.assertTrue(pending.exists())
+        self.assertFalse((self.saved / "bundle.json").exists())
+        self.assertEqual(self.marker.read_bytes(), b"opaque")
+
+    def test_recovery_rejects_redirected_home(self):
+        self.interrupt()
+        alias = install.HOME / "alias"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", alias, install.HOME],
+                           check=True, stdout=subprocess.DEVNULL)
+        else:
+            alias.symlink_to(install.HOME, target_is_directory=True)
+        try:
+            with patch.object(install, "HOME", alias), self.assertRaisesRegex(ValueError, "Redirected"):
+                self.command(self.recover)
+        finally:
+            if os.name == "nt":
+                alias.rmdir()
+            else:
+                alias.unlink()
+        self.assertTrue(self.lock.exists())
 
     def test_refuse_running_from_target(self):
         self.runtime()

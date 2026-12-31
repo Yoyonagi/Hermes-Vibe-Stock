@@ -124,19 +124,10 @@ with tempfile.TemporaryDirectory(dir=os.getenv("TMPDIR")) as d:
             env=dict(os.environ, VIBE_HOME=str(VENV / "profile"), PYTHONPATH=""),
             text=True,
         )
-        subscription, b = map(json.loads, raw.strip().splitlines())
-        assert subscription["vibe_payg_enabled"] is False
-        print(
-            "usage",
-            b["vibe_budget"]["usage_percentage"],
-            b["api_budget"]["usage_percentage"],
-        )
-        assert (
-            b["vibe_budget"]["usage_percentage"] < 99
-            and b["api_budget"]["usage_percentage"] == 0
-            and all(b[x]["payg_enabled"] is False for x in ("api_budget", "vibe_budget"))
-        )
-        return b["vibe_budget"]["usage_percentage"]
+        from bench_acp import allowance
+        used = allowance(raw)
+        print("usage", used, json.loads(raw.strip().splitlines()[-1])["api_budget"]["usage_percentage"])
+        return used
 
     try:
         a = meter()
