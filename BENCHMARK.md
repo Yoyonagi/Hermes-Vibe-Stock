@@ -1,5 +1,28 @@
 # Vibe Stock measurements
 
+## 0.20 development — Hermes 1.1.2 / stock 3.2.10 Windows
+
+`bench_efficiency.py` on a local tool catalog: compact MCP response encoding
+35,864 → 34,766 bytes (23 functions), 71,597 → 69,351 (44 functions), same
+parsed schema. These are HTTP bytes, not model tokens. On 50 synthetic exchanges,
+turning on compact history changed document + block bytes from 38,468 to 14,098
+for four identical tool results and 13,715 to 13,867 for a single result.
+
+Two cold Flash calls, no external tools, each had four synthetic fixture outputs
+(A B A B), each output repeating `line test ` 600 times then a random key.
+Asked for keys from call3 then call2: both exact. Reported input 11,265 tokens
+without, 8,899 with reference encoding. Different fresh keys, one pair only;
+not a billing estimate. Unique-output chats may see no savings.
+
+`bench_efficiency.py --picker` with simulated warm catalog cache, three seconds
+between picker and client, actual stock handshake, no prompt. Client construction
+to ready 9.90 s off / 4.57 s on, picker took 0.006 s with prediction. One pair,
+order and filesystem cache uncontrolled. Not a measurement of Desktop UI or TTFT.
+
+`python -m unittest test_long_session` exercises 320 turns through the bridge
+using synthetic ACP streams, two conversation IDs, model changes, host summaries,
+compaction events, exact delivery and clean lease retirement. Not 320 live calls.
+
 ## 0.19 development
 
 Development fixture based on 57a132d plus GIF preview and benchmark-only edits; not a benchmark of final integrated binaries. Vibe 3.2.10 / Hermes 1.1.2 Windows. `bench_vision.py --live --gif`: Flash/Nano/Flash first-frame color + second image, random reference, reversed colors exact; all three cold, initial test selection restored. `bench_read.py --live queued` vs `--live parked`: 47/47 offered tools, single real read, exact answer and reasoning callbacks matched on both turns. Queued request 14.402 s + continuation 1.400 s, 2 ACP prompts, 38,892 input / 30,208 reported cache reads. Parked 13.240 s + 1.208 s, 1 ACP prompt, 21,815 input / 6,656 reported cache reads. One pair, not evidence of lower cost or a general speedup. Host waits excluded. Keep queued as default.

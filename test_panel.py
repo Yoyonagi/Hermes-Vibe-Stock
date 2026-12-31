@@ -20,6 +20,44 @@ def load(name, file):
 
 
 class Panel(unittest.TestCase):
+    def test_two_processes_publish_without_lost_update(self):
+        import subprocess
+        import sys
+        import time
+        script = """
+import runpy, sys, time
+from pathlib import Path
+home, key = Path(sys.argv[2]), sys.argv[3]
+publish = runpy.run_path(sys.argv[1])["publish"]
+class Snapshot(dict):
+    panel_key = key * 64
+original = publish.__globals__["_read"]
+def read(path):
+    data = original(path)
+    time.sleep(0.35)
+    return data
+publish.__globals__["_read"] = read
+(home / key).touch()
+while not (home / 'start').exists():
+    time.sleep(.01)
+assert publish(Snapshot(turns=1), home)
+"""
+        workers = [subprocess.Popen([sys.executable, "-IB", "-c", script,
+                    ROOT / "vibe_stock/panel.py", self.home, key]) for key in "ab"]
+        try:
+            deadline = time.monotonic() + 10
+            while not all((self.home / key).exists() for key in "ab"):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            (self.home / "start").touch()
+            self.assertEqual([p.wait(10) for p in workers], [0, 0])
+            self.assertEqual(set(self.panel.report(self.home)["sessions"]), {k * 64 for k in "ab"})
+        finally:
+            for p in workers:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
     def test_setup_counts_only(self):
         expected = dict(live_reuses=4, disk_resumes=2, cold_starts=1, setup_ms=350,
                         setup_samples=7, history_skipped=44, expired_reads=0,
@@ -230,6 +268,26 @@ class Panel(unittest.TestCase):
         ):
             self.assertEqual(legacy[label], "—")
 
+    def test_conversation_index(self):
+        import hashlib
+        diag = load("diagnostics", "vibe_stock/diagnostics.py")
+        for sid in ("private-a", "private-b", "private-a"):
+            diag.Turn(sid).finish(False)
+            self.assertTrue(self.panel.publish(diag.snapshot(sid), self.home))
+        report = self.panel.report(self.home)
+        self.assertNotIn("private-", self.panel_file().read_text() + json.dumps(report))
+        for sid, turns in (("private-a", 2), ("private-b", 1)):
+            key = hashlib.sha256(("vibe-panel:" + sid).encode()).hexdigest()
+            self.assertEqual(report.get("sessions", {}).get(key, {}).get("counts", {}).get("turns"), turns)
+        for i in range(20):
+            sid = f"private-{i}"
+            diag.Turn(sid).finish(False)
+            self.panel.publish(diag.snapshot(sid), self.home)
+        report = self.panel.report(self.home)
+        self.assertEqual(len(report["sessions"]), 16)
+        self.assertNotIn(key, report["sessions"])
+        self.assertLess(len(json.dumps(report)), 48000)
+
     def test_latest_session_export(self):
         diag = load("diagnostics", "vibe_stock/diagnostics.py")
         turn = diag.Turn("SECRET")
@@ -250,7 +308,9 @@ class Panel(unittest.TestCase):
         self.assertEqual(self.panel.report(self.home)["counts"], {})
         with patch("os.replace", side_effect=PermissionError):
             self.assertFalse(self.panel.publish(counts, self.home))
-        self.assertEqual(list(self.home.iterdir()), [self.panel_file()])
+        lock = self.home / (self.panel.FILE + ".lock")
+        self.assertEqual(set(self.home.iterdir()), {self.panel_file(), lock})
+        self.assertEqual(lock.read_bytes(), b"")
 
     def panel_file(self):
         return self.home / "vibe-stock-panel.json"

@@ -6,7 +6,12 @@ Do not put credentials, tokens, profiles, or personal data from the Hermes
 state in this repository. Current target: **Hermes 1.1.2 / Windows 11**, with
 Linux/NAS paths tested separately on an older release.
 
-## Current working version: 0.19.0-rc1 / panel 1.7.0
+## Current working version: 0.20.0-rc1 / panel 1.8.0
+
+See README for opt-in picker prediction, history references and auto parking.
+Use `bench_efficiency.py` for payload counts and `--picker` for real handshake
+measurements. Test `--update-all` and `--rollback-all` on disposable installations.
+Verify actual Desktop focus switches before stable promotion. Below: older notes.
 
 Recovery, GIF previews, opt-in retention and pressure retirement: see README. Compare `bench_warm_pressure.py` (synthetic only) and `bench_read.py` (live). Use `bench_vision.py --live --gif` to exercise first-frame previews. Below are 0.18 verification notes.
 
@@ -21,7 +26,7 @@ older observations are historical.
 
 Native context: check `test_native_meter.py` on 1.1.1. Account for per-request clients, not just agent.client. Recheck renderer, cross-process settlement and plugin loading after Hermes upgrades.
 
-The former reset heuristic is now telemetry only (`context_drops`). Retain the same ACP session on successful Vibe compaction with a matching Hermes transcript. The stock Hermes compressor reads usage.prompt_tokens; never substitute ACP occupancy. Companion status is profile-wide, not chat-bound.
+The former reset heuristic is now telemetry only (`context_drops`). Retain the same ACP session on successful Vibe compaction with a matching Hermes transcript. The stock Hermes compressor reads usage.prompt_tokens; never substitute ACP occupancy. Panel 1.8 matches chat metrics by focus; allowance remains profile-wide.
 
 Stock automatic context reduction can be silent. The reset heuristic requires a drop of at least 8192 tokens and a quarter of the comparison baseline (previous occupancy at the same window, or input at/above the window). Do not label these confirmed compactions.
 

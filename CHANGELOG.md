@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.20.0-rc1
+
+- Add opt-in picker prediction, repeated-output references and adaptive local read parking.
+- Compact MCP JSON without removing schema constraints. Add 320-turn offline stress coverage.
+- Panel 1.8 selects focused-chat diagnostics; hide unmatched conversation metrics.
+- Add `--update-all` and `--rollback-all` for the dedicated runtime, provider and existing panel.
+
 ## 0.19.0-rc1
 
 - Distinguish locked, missing and ended sessions, sign-in outages, context overflow and compaction failures. Show validated allowance windows and reset timestamps when supplied. Grant an active native compaction at most one extra 120-second interval without resending the turn.

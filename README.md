@@ -5,7 +5,7 @@ over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while usin
 the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
 committed.
 
-0.19.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+0.20.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
 [`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
@@ -17,6 +17,19 @@ implemented and offline-tested; the chat-only NAS runbook is
 - Add opt-in adaptive retention and asynchronous retirement. Defaults are unchanged. See README and BENCHMARK for limits and evidence.
 
 `HERMES_VIBE_ADAPTIVE_WARM=1` gives a session with two consecutive live hits up to 240 seconds idle and one eviction reprieve. `HERMES_VIBE_ASYNC_RETIRE=1` allows a single background retirement under pool pressure, with no queue; saturation falls back to synchronous cleanup. Neither switch changes the three-idle limit or the 15-second parked limit. Neither is required for native Vibe image or context adaptation. The plugin follows ACP occupancy reports and does not change model capacity or replay rejected prompts.
+
+## 0.20 efficiency controls
+
+- `HERMES_VIBE_PICKER_WARM=1` opts into starting one dormant interpreter after
+  a successful provider picker catalog lookup. This is a prediction, not a
+  selection event. Mere browsing can use resources for 30 seconds; it does not
+  send a prompt. Reuse requires the same process. `HERMES_VIBE_PREWARM=0` wins.
+- `HERMES_VIBE_COMPACT_HISTORY=1` represents exact repeats of rendered tool
+  outputs at least 512 characters long by the earlier history array index.
+  Call IDs and order remain distinct. Hermes history stays intact. The model
+  must resolve these references; disable for literal forensic replay. This
+  separates resume scope and adds instructions even without repeat outputs.
+- MCP JSON responses omit optional whitespace; no tools or constraints removed.
 
 ## Use
 
@@ -83,7 +96,19 @@ Check both PAYG flags and never enable API key fallback for this plugin.
 
 Run `python verify.py` on a trusted checkout first. With provider sessions idle, run `python install.py --update-provider`. It stages and verifies just the provider, saves the previous directory under `HERMES_HOME/vibe-stock-backups`, and prints an ID. Restore with `python install.py --rollback-provider ID`. Ordinary swap errors attempt restoration; do not interrupt the two renames. No CLI, login profile, panel or default model changes. Reload with `hermes plugins disable vibe-stock` then `hermes plugins enable vibe-stock --no-allow-tool-override`. Check `hermes plugins show vibe-stock`. `python verify.py --installed` compares against the current checkout, not a rolled-back version.
 
-## Operation (0.19.0)
+## Bundle upgrade (existing installation)
+
+Close all Vibe sessions first. Run from a trusted checkout using Python outside
+that dedicated Vibe environment. `python install.py --update-all` verifies the
+runtime, changes it only if the pin differs, updates the provider and updates the
+panel if already installed. For local wheels add `--wheelhouse PATH`. Record
+the printed ID. `python install.py --rollback-all bundle-ID` reverses the bundle.
+Keep both the plugin backups and any sibling runtime backup. Reload the provider
+and Desktop afterwards. Never interrupt a swap: ordinary exceptions trigger
+restoration but a power loss or process kill is not transactional. The updater
+leaves the login profile in place. Use separate environments per profile.
+
+## Operation (0.20.0)
 
 ```text
 Hermes request -> session scope + transcript check
@@ -99,7 +124,7 @@ hashing the long history; accepted continuations still check the full prefix.
 Parked reads stay opt-in. Pending reads bypass redundant history construction,
 not approval, result matching or workspace validation.
 
-Panel 1.7 can display independent weekly and monthly allowance warnings. If the
+Panel 1.8 can display independent weekly and monthly allowance warnings. If the
 host quota cache lacks weekly data, run `usage.py --panel-cache HERMES_HOME`
 with the isolated Vibe Python and replace HERMES_HOME with the actual Hermes
 profile directory. This writes a sanitized snapshot, not an automatic refresh.
@@ -108,19 +133,26 @@ interactive Hermes form handler and an explicitly offered `clarify` on an automa
 tool turn. No extra Vibe tools are enabled. ACP withdrawals target only their
 own pending approval; late grants cannot authorize a withdrawn request.
 
-Panel 1.7 distinguishes live reuse from disk resume. Setup runs from lease
+Panel 1.8 distinguishes live reuse from disk resume. Setup runs from lease
 acquisition through preparation or parked delivery, not model generation.
 A cold start may be the first message; a resume fallback counts a rejected
 setup, not an additional user request. Messages skipped excludes tool payload
 bytes and is not a reduction in billed tokens. Prompt attempts count calls
 into the ACP prompt path, not network receipts. Missing counters on older
-providers are unknown, not zero. The panel is the latest published session,
-not necessarily the foreground tab. No text or session IDs are added.
+providers are unknown, not zero. The Desktop companion matches the focused stored chat against up to 16
+pseudonymous snapshots. Missing or unmatched IDs show no chat metrics. The CLI
+transports that bounded profile index; it contains hashes, not raw conversation
+IDs or text. Allowances are still profile-level.
 
 
-Vibe owns its working context. Completed native compactions and unexplained occupancy drops keep healthy sessions alive. Failed or unfinished compaction, cancellation, a changed Hermes transcript or a dead process still require recovery. Panel 1.5 shows latest profile-wide Vibe context in the status bar for five minutes after the latest turn (polls every minute). Hover for exact tokens. A confirmed compaction is marked on that turn; a drop alone is not proof. The companion is separate from the native meter.
+Vibe owns its working context. Completed native compactions and unexplained occupancy drops keep healthy sessions alive. Failed or unfinished compaction, cancellation, a changed Hermes transcript or a dead process still require recovery. Panel 1.8 shows the matching chat’s Vibe context in the status bar for five minutes after the latest turn (polls every minute). Hover for exact tokens. A confirmed compaction is marked on that turn; a drop alone is not proof. The companion is separate from the native meter.
 
 On Hermes 1.0.7, 1.1.1 and 1.1.2, the provider also wraps `gateway.session_usage.usage_stats`, `tui_usage` and `agent.context_breakdown.compute_session_context_breakdown` in memory after a valid ACP occupancy report. Only matching Vibe turns get a different nested `usage` context display. The displayed compression count includes successful confirmed ACP compactions observed for this session in this process, never inferred drops. Auxiliary requests such as chat titles do not replace the main context sample. No Hermes files, compressor settings, raw prompt counts, or billing data are changed. This is a private integration, not a supported provider API. A serialized stats-only snapshot, different Hermes version, no occupancy, or a stale/mismatched chat falls back to the original meter. Launch with `HERMES_VIBE_NATIVE_METER=0` to disable. Restart the gateway to unload the in-memory wrappers completely.
+
+`HERMES_VIBE_PARK_READS=auto` queues first and learns on the current live lease.
+A matching successful local read within three seconds and 65,536 characters can
+qualify a repeat for parking. Slow or uncertain results do not qualify. Use `0`
+for the default queued behavior. Each mode has a separate reuse scope.
 
 Experimental: `HERMES_VIBE_PARK_READS=1` in the launching environment holds the first read batch inside the existing ACP prompt. Unset it for normal queued batching. Up to four calls arriving within 75 ms can join: `read_file`, `search_files`, `skills_list`, `skill_view`, `web_search`, `web_extract`. Late requests after sealing are rejected. Only exact transcript and call matches receive text results, routed by ID even if returned out of order. Hermes still approves and executes tools; writes never park. The 15 s pending lease does not persist. Slow approvals, edits or expiry can force normal history replay. See BENCHMARK.md. No guarantee of lower cost or latency.
 

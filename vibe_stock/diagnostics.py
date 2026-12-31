@@ -18,11 +18,22 @@ def _key(sid):
     return None
 
 
+class _Snapshot(dict):
+    # Keep the Desktop lookup token out of logged counters and JSON exports.
+    __slots__ = ("panel_key",)
+
+
 def snapshot(sid):
     """Detached totals; divide latency_ms by turns, first_chunk_ms by first_chunks."""
     key = _key(sid)
     with _lock:
-        return dict(_sessions[key][0]) if key in _sessions else {}
+        if key not in _sessions:
+            return {}
+        result = _Snapshot(_sessions[key][0])
+    result.panel_key = hashlib.sha256(
+        b"vibe-panel:" + sid.encode("utf-8", "surrogatepass")
+    ).hexdigest()
+    return result
 
 
 def compaction_phase(event):

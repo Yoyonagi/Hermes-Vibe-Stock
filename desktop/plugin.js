@@ -1,3 +1,4 @@
+import { useState, useEffect } from "react";
 import { atom, host, PANES_AREA, STATUSBAR_AREAS, useQuery, useValue } from "@hermes/plugin-sdk";
 import { jsx } from "react/jsx-runtime";
 
@@ -5,7 +6,32 @@ const threshold = atom(20);
 const valid = n => Number.isInteger(n) && n >= -1 && n <= 100;
 const warning = {color: "var(--ui-warning, #ce8724)", fontWeight: 600};
 
-async function read(owner, limit) {
+const missing = atom(null);
+
+// Only the durable ID matches the provider. Never put it in storage, query
+// keys, CLI arguments or output. A late digest cannot select a previous chat.
+async function lookupKey(id) {
+  try {
+    const bytes = new TextEncoder().encode("vibe-panel:" + id);
+    const hash = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(hash), b=>b.toString(16).padStart(2,"0")).join("");
+  } catch { return null; }
+}
+
+function useConversation() {
+  const stored = useValue(host.state.focusedStoredSessionId ?? missing);
+  const id = typeof stored === "string" && stored.trim() ? stored : null;
+  const [resolved, setResolved] = useState(null);
+  useEffect(()=>{
+    if (!id) return;
+    let active = true;
+    lookupKey(id).then(key=>{ if (active) setResolved({id,key}); });
+    return ()=>{ active = false; };
+  }, [id]);
+  return !id ? null : resolved?.id === id ? resolved.key : undefined;
+}
+
+async function read(owner, limit, key) {
   const args = profile => ({argv: ["--profile", profile, "vibe-panel", "--threshold", String(limit)]});
   let result;
   if (!owner) throw Error("No profile");
@@ -22,23 +48,28 @@ async function read(owner, limit) {
   for (const line of result.output.split(/\r?\n/)) {
     try {
       const value = JSON.parse(line);
-      if (value?.schema === "vibe-panel/1" && value.allowance && value.counts) return value;
+      if (value?.schema === "vibe-panel/1" && value.allowance && value.counts) {
+        // Never cache the full index or substitute the profile's latest turn.
+        const row = key && value.sessions?.[key];
+        return {key, allowance:value.allowance, counts:row?.counts ?? {}, updated:row?.updated};
+      }
     } catch { /* not the report */ }
   }
   throw Error("Missing report");
 }
 
 function useReport() {
-  const owner = useValue(host.state.focusedSessionOwner);
+  const owner = useValue(host.state.focusedSessionOwner ?? missing);
+  const key = useConversation();
   const limit = useValue(threshold);
-  const profile = useValue(host.state.profile);
+  const profile = useValue(host.state.profile ?? missing);
   const scope = owner && {connectionId: owner.connectionId, profile: owner.profile || (!owner.connectionId && profile)};
   const query = useQuery({
-    queryKey: ["vibe-panel", scope?.connectionId, scope?.profile, limit],
-    queryFn: () => read(scope, limit), enabled: !!scope, retry: false,
+    queryKey: ["vibe-panel", scope?.connectionId, scope?.profile, limit, key],
+    queryFn: () => read(scope, limit, key), enabled: !!scope && key !== undefined, retry: false,
     refetchInterval: 60000, staleTime: 30000,
   });
-  const report = scope && !query.isError && !query.isPlaceholderData ? query.data : null;
+  const report = scope && key !== undefined && query.data?.key === key && !query.isError && !query.isPlaceholderData ? query.data : null;
   const a = report?.allowance;
   const elapsed = Math.max(0, (Date.now() - (query.dataUpdatedAt || Date.now())) / 1000);
   const windowStatus = w => {
@@ -65,9 +96,9 @@ function Chip() {
   if (week.low) info.push(`Vibe weekly low: ${report.allowance.weekly.remaining.toFixed(2)}% left`);
   if (month.low) info.push(`Vibe low: ${report.allowance.remaining.toFixed(2)}% left`);
   if (current && Number.isSafeInteger(used) && used>=0 && Number.isSafeInteger(size) && size>0)
-    info.push(`Vibe last: ${(100*used/size).toFixed(1)}% ctx`);
+    info.push(`Vibe chat: ${(100*used/size).toFixed(1)}% ctx`);
   if (current && c?.last_compacted===1) info.push("Vibe compacted");
-  const title="Latest Vibe turn in this profile, not necessarily this chat" +
+  const title="Profile allowance · Vibe activity for this chat only" +
     (current && Number.isSafeInteger(used) && Number.isSafeInteger(size) ? ` · ${used} / ${size} active tokens` : "");
   return info.length ? jsx("span",{style:week.low || month.low ? warning:undefined,title,children:info.join(" · ")}) : null;
 }
@@ -116,8 +147,8 @@ function Pane({storage}) {
       }, children:Array.from({length:102}, (_, i)=>jsx("option", {value:i-1,children:i ? `${i-1}%` : "Off"},i)),
     },"threshold")]},"label"),
     jsx("p", {children:jsx("button", {disabled:query.isFetching, onClick:()=>query.refetch(), children:"Reread local files"})},"reload"),
-    jsx("strong", {children:"Latest Vibe session · this profile"},"session"),
-    jsx("p", {children:count("turns") ? (Number.isSafeInteger(report.updated) ? new Date(report.updated*1000).toLocaleString() : "Time unavailable") : "No completed turns recorded"},"stamp"),
+    jsx("strong", {children:"Vibe activity · this chat"},"session"),
+    jsx("p", {children:count("turns") ? (Number.isSafeInteger(report.updated) ? new Date(report.updated*1000).toLocaleString() : "Time unavailable") : "No matching conversation data available"},"stamp"),
     ...fields.map(([label,key])=>row(label,metric(key))),
     row("Mean turn",avg("latency_ms","turns")),row("Mean first chunk",avg("first_chunk_ms","first_chunks")),
     row("Mean setup",avg("setup_ms","setup_samples")),

@@ -1,6 +1,7 @@
-"""Install the model provider only. Never edit credentials or select a default."""
+"""Manage Vibe Stock. Never edit credentials or select a default."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import platform
@@ -233,7 +234,35 @@ def replace_provider(restore=None):
     )
 
 
+@contextmanager
+def _installation_lock():
+    backups = HOME / "vibe-stock-backups"
+    if backups.is_symlink() or backups.is_junction():
+        raise ValueError("Refusing redirected backup directory")
+    backups.mkdir(mode=0o700, exist_ok=True)
+    path = backups / ".bundle-lock"
+    lock = path.open("x")  # Fail on contention; never remove another writer's lock.
+    try:
+        yield
+    finally:
+        try:
+            lock.close()
+            path.unlink()
+        except OSError:
+            # Cleanup must not mask a committed rollback ID or swap failure.
+            try:
+                print(f"Stale installation lock: {path}. Remove only after all installers exit.",
+                      file=sys.stderr)
+            except (OSError, ValueError):
+                pass
+
+
 def _swap(target, kind, restore, check_files, read_source):
+    with _installation_lock():
+        return _swap_locked(target, kind, restore, check_files, read_source)
+
+
+def _swap_locked(target, kind, restore, check_files, read_source):
     backups = HOME / "vibe-stock-backups"
     if restore is not None and not re.fullmatch(kind + r"-[0-9a-f]{32}", restore):
         raise ValueError("Expected a local plugin backup ID")
@@ -309,7 +338,25 @@ def main(argv=None):
     mode.add_argument(
         "--rollback-panel", metavar="ID", help="Restore a local companion backup"
     )
+    mode.add_argument("--update-all", action="store_true",
+                      help="Update existing runtime to pin, provider and installed panel together")
+    mode.add_argument("--rollback-all", metavar="ID", help="Restore a verified bundle backup")
+    p.add_argument("--wheelhouse", type=Path, help="Use only local wheels for --update-all")
     args = p.parse_args(argv)
+    if args.wheelhouse is not None and not args.update_all:
+        p.error("--wheelhouse requires --update-all")
+    if args.update_all or args.rollback_all is not None:
+        if sys.version_info < (3, 12):
+            raise SystemExit("Use Python 3.12 or newer")
+        from bundle_update import update
+
+        saved = update(sys.modules[__name__], args.rollback_all, args.wheelhouse)
+        if saved:
+            print("Verified bundle. Rollback ID:", saved)
+            print("Reload vibe-stock and any installed Desktop panel.")
+        else:
+            print("Verified bundle. Already matches. No changes.")
+        return
     if args.install_panel or args.rollback_panel is not None:
         if sys.version_info < (3, 12):
             raise SystemExit("Use Python 3.12 or newer")

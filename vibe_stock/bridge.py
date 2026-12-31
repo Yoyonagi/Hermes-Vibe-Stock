@@ -227,6 +227,12 @@ def prepare(
         instructions.append(
             f"The underlying model is {model}. Hermes is the host and Vibe is the ACP client runtime, not the model name."
         )
+    compact_history = os.environ.get("HERMES_VIBE_COMPACT_HISTORY") == "1"
+    if compact_history:
+        instructions.append(
+            "In history.json, same_tool_output_as_index means identical content to the "
+            "earlier tool record at that zero-based array index. Keep each call distinct."
+        )
     doc = "\n\n".join(instructions)
     if instructions_only:
         return doc, []
@@ -282,6 +288,15 @@ def prepare(
     else:
         text = "Continue the last request using the attached conversation and results."
     if transcript:
+        if compact_history:
+            first = {}
+            for i, record in enumerate(transcript):
+                output = record["content"]
+                if record.get("role") == "tool" and isinstance(output, str) and len(output) >= 512:
+                    index = first.setdefault(output, i)
+                    if index != i:
+                        del record["content"]
+                        record["same_tool_output_as_index"] = index
         attach(
             "history.json",
             json.dumps(
@@ -1103,7 +1118,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities=capabilities,
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.19.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.20.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(
@@ -1173,14 +1188,16 @@ class Client(ACPClient):
             tools,
             choice,
         )
+        park_mode = os.environ.get("HERMES_VIBE_PARK_READS")
         park = bool(
             key
             and tools
             and choice in (None, "auto")
-            and os.environ.get("HERMES_VIBE_PARK_READS") == "1"
+            and park_mode in ("1", "auto")
         )
         if park:
-            key = warm.digest([key.hex(), "park-read-v1"])
+            scope = "park-auto-v1" if park_mode == "auto" else "park-read-v1"
+            key = warm.digest([key.hex(), scope])
             if store:
                 store = resume.Store(store.directory, key)
         try:
@@ -1263,9 +1280,11 @@ class Client(ACPClient):
                         item.park_host = None
                         item.parked = None
                     else:
-                        h.begin()
-                        if park and item.turns < 25:
-                            h.park_notify = item.owner.inbox.put
+                        candidate = item.auto_read(tail) if park_mode == "auto" else None
+                        if park and item.turns < 25 and (park_mode == "1" or candidate):
+                            h.begin(notify=item.owner.inbox.put, park_name=candidate)
+                        else:
+                            h.begin()
                         item.metrics.counts["acp_prompts"] = 1
                         it = item.rpc(
                             "session/prompt",
@@ -1318,6 +1337,8 @@ class Client(ACPClient):
                             "".join(parts) if not calls or stream_tool_text else ""
                         )
                         item.mark = warm.checkpoint(messages, visible, calls)
+                        if park and park_mode == "auto" and item.parked is None:
+                            item.observe_queue(calls)
         finally:
             if sid:
                 snapshot = diagnostics.snapshot(sid)

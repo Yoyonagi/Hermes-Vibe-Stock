@@ -25,6 +25,24 @@ def catalog(force_refresh=False):
         return list(_cache[1])
 
 
+def _picker_catalog(force_refresh=False):
+    # Catalog lookup is an early signal, not proof of a model selection.
+    import os
+
+    ids = catalog(force_refresh)
+    if (ids and os.environ.get("HERMES_VIBE_PICKER_WARM") == "1"
+            and os.environ.get("HERMES_VIBE_PREWARM", "1") == "1"):
+        from . import warm
+        from .bridge import prewarm
+
+        try:
+            if warm.needs_spare():
+                prewarm()
+        except (RuntimeError, OSError):
+            pass  # Speculation must never prevent listing working models.
+    return ids
+
+
 class Stock(ProviderProfile):
     def supported_reasoning_efforts(self, model):
         return model_capabilities(model).reasoning
@@ -76,7 +94,7 @@ profile = Stock(
     process_command=str(EXE),
     supports_streaming=True,
     supports_vision=True,
-    picker_catalog=catalog,
+    picker_catalog=_picker_catalog,
     static_models=(
         "mistral-large-4-0",
         "mistral-5-0-flash",

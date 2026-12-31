@@ -27,7 +27,8 @@ def scope(sid, profile, cwd, model, effort, tools, choice):
         enabled = os.environ.get("HERMES_VIBE_STOCK_RESUME", "1") == "1"
         key = warm.digest(
             [
-                "native-doc-v3",
+                "native-doc-v3-refs" if os.environ.get("HERMES_VIBE_COMPACT_HISTORY") == "1"
+                else "native-doc-v3",
                 home,
                 Path(profile).resolve(),
                 workspace,

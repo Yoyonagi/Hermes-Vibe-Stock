@@ -1,32 +1,50 @@
 // Offline SDK contract harness. Run with node desktop/test_plugin.mjs.
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import {webcrypto, createHash} from "node:crypto";
 import vm from "node:vm";
 const source = readFileSync(new URL("plugin.js", import.meta.url), "utf8");
 const owner = {connectionId:"here", profile:"bot"};
 let routes = [{...owner, targetProfile:"local"}];
-let request, query, data;
+let request, query, data, payload, state, previous, cleanup;
+const sid = "private-a";
+const key = createHash("sha256").update("vibe-panel:" + sid).digest("hex");
 const parts = {};
 const sdk = {
   host: {
-    state:{focusedSessionOwner:owner}, profileRoutes:async()=>routes,
+    state:{focusedSessionOwner:owner, focusedStoredSessionId:sid, focusedSessionId:"runtime"}, profileRoutes:async()=>routes,
     requestProfile:async (...args)=>{
       request=args;
-      return {code:0,output:"diagnostic\n"+JSON.stringify(data)+"\n"};
+      return {code:0,output:"diagnostic\n"+JSON.stringify(payload)+"\n"};
     },
   },
+  useState:init=>[state ?? init, value=>state=value],
+  useEffect:(effect,[id])=>{if(previous!==id){cleanup?.();previous=id;cleanup=effect()}},
   useQuery:opts=>{query=opts;return {data}}, useValue:x=>x?.get ? x.get() : x,
   atom:v=>({get:()=>v,set:n=>v=n}), PANES_AREA:"panes", STATUSBAR_AREAS:{right:"chip"},
   jsx:(type, props)=>typeof type==="function" ? type(props) : {type,...props},
 };
 const body = source.replace(/import[^;]+;/g, str=>str.replace("import", "const").replace(/from .+;/,"=sdk;"))
                    .replace("export default", "plugin =");
-const ctx={sdk,plugin:null};
+const ctx={sdk,plugin:null,crypto:webcrypto,TextEncoder};
 vm.runInNewContext(body,ctx);
 ctx.plugin.register({storage:{get:()=>10},register:p=>parts[p.area]=p});
 assert.equal(ctx.plugin.id,"vibe-panel");
 assert.equal(parts.panes.title,"Vibe diagnostics");
-data={schema:"vibe-panel/1",counts:{turns:123,secret:"PRIVATE"},allowance:{state:"fresh",age:12,low:true,remaining:5}};
+const row={counts:{turns:123,secret:"PRIVATE"}};
+payload={schema:"vibe-panel/1",counts:{turns:77777},sessions:{[key]:row},allowance:{state:"fresh",age:12,low:true,remaining:5}};
+async function refresh(){
+  parts.panes.render();
+  for(let n=0;!query.enabled && n<100;n++) {
+    await new Promise(resolve=>setTimeout(resolve,1));
+    parts.panes.render();
+  }
+  assert.ok(query.enabled);
+  data=await query.queryFn();
+  assert.ok(!JSON.stringify([query.queryKey,data,request]).includes(sid));
+  assert.doesNotMatch(JSON.stringify(data),/77777/);
+}
+await refresh();
 assert.match(JSON.stringify(parts.chip.render()),/5/);
 assert.equal((await query.queryFn()).counts.turns,123);
 assert.equal(request[1],"cli.exec");
@@ -70,6 +88,19 @@ data.allowance.weekly.reset_at=new Date(Date.now()-1000).toISOString();
 assert.equal(parts.chip.render(),null);
 data.allowance.weekly.reset_at=null;
 assert.match(JSON.stringify(parts.panes.render()),/next request/i);
+sdk.host.state.focusedStoredSessionId="private-b";
+assert.doesNotMatch(JSON.stringify(parts.panes.render()),/357930/);
+await refresh();
+assert.deepEqual(Object.keys(data.counts),[]);
+assert.doesNotMatch(JSON.stringify(parts.panes.render()),/357930|77777/);
+delete sdk.host.state.focusedStoredSessionId;
+await refresh();
+assert.deepEqual(Object.keys(data.counts),[]);
+sdk.host.state.focusedStoredSessionId=sid;
+delete payload.sessions;
+await refresh();
+assert.deepEqual(Object.keys(data.counts),[]);
+assert.equal(data.allowance.remaining,5);
 routes.push(routes[0]);
 await assert.rejects(query.queryFn());
 console.log("Desktop contract passed");

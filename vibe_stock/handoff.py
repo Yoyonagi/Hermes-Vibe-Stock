@@ -57,7 +57,7 @@ def _snapshot(schema):
     return snapshot
 
 
-def _read_failed(message):
+def _read_failed(message, *, strict=False):
     if message.get("is_error"):
         return True
     body = message["content"]
@@ -66,7 +66,7 @@ def _read_failed(message):
     try:
         envelope = json.loads(body)
     except (ValueError, RecursionError):
-        return False
+        return strict
     return isinstance(envelope, dict) and bool(envelope.get("error"))
 
 
@@ -122,12 +122,13 @@ class Handoff:
 
         self.begin()
 
-    def begin(self):
+    def begin(self, *, notify=None, park_name=None):
         with self.lock:
             if self.pending is not None:
                 raise RuntimeError("Pending read not resolved")
             self._expired = None
-            self.park_notify = None
+            self.park_notify = notify
+            self._park_name = park_name
             self._turn = object()
             self.calls = []
             self.seen = set()
@@ -152,7 +153,7 @@ class Handoff:
                 if v in ("2025-03-26", "2025-06-18", "2025-11-25")
                 else "2025-11-25",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hermes", "version": "0.19.0"},
+                "serverInfo": {"name": "hermes", "version": "0.20.0"},
                 "instructions": "These functions request execution by Hermes. Batch up to four independent read-only lookups. Other actions must be requested alone. Then stop.",
             }
         if method == "ping":
@@ -164,6 +165,13 @@ class Handoff:
         pending = None
         with self.lock:
             error = self._queue(params) if turn is self._turn else "Expired turn. Stop."
+            # Never park a later call after acknowledging the first as queued.
+            if (
+                not error
+                and len(self.calls) == 1
+                and self._park_name not in (None, self.calls[0].function.name)
+            ):
+                self.park_notify = None
             if not error and self.park_notify and self.calls[-1].function.name in READS:
                 call_id = self.calls[-1].id
                 first = self.pending is None
@@ -346,7 +354,7 @@ class Handoff:
                     obj["error"] = {"code": -32601, "message": "Unsupported method"}
                 else:
                     obj["result"] = result
-                body = json.dumps(obj).encode()
+                body = json.dumps(obj, separators=(",", ":")).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))

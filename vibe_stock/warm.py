@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 from typing import Any
 
 from .diagnostics import Turn
-from .handoff import Handoff
+from .handoff import Handoff, _read_failed
 
 
 def digest(value):
@@ -138,6 +138,40 @@ class Lease:
         self.store = None
         self.claim = None
         self.parked = None
+
+    queued_read = None
+
+    def observe_queue(self, calls):
+        # Single local lookups only: don't split known sequential batches
+        # or predict network waits. Evidence never crosses leases or disk.
+        self.queued_read = None
+        if len(calls) == 1 and calls[0].function.name in (
+            "read_file",
+            "search_files",
+            "skill_view",
+            "skills_list",
+        ):
+            self.queued_read = (calls[0].function.name, time.monotonic())
+
+    def auto_read(self, tail):
+        # Only a matched live delta can supply the result. Keep ample
+        # headroom under the 15 s parked lease and bound envelope parsing.
+        evidence, self.queued_read = self.queued_read, None
+        if not evidence or not tail or len(tail) != 1:
+            return None
+        name, sent = evidence
+        result = tail[0]
+        body = result.get("content")
+        if (
+            result.get("role") == "tool"
+            and 0 <= time.monotonic() - sent <= 3
+            and isinstance(body, str)
+            and 0 < len(body) <= 65536
+            and body.strip()
+            and not _read_failed(result, strict=True)
+        ):
+            return name
+        return None
 
     def start(self, client, tools, timeout, model, effort, select):
         claim, self.claim = self.claim, None

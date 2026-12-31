@@ -2,7 +2,9 @@
 
 import json
 import os
+import re
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -158,17 +160,76 @@ def _home(home):
     return Path(home)
 
 
+# cli.exec truncates merged output at 48,000 characters. Keep room for
+# diagnostics on stderr even with every counter present at maximum width.
+_SESSION_LIMIT = 16
+_publish_lock = threading.Lock()
+
+
+def _index(data):
+    rows = data.get("sessions")
+    if not isinstance(rows, dict):
+        return {}
+    result = {}
+    now = time.time()
+    for key, row in list(rows.items())[-_SESSION_LIMIT:]:
+        if not re.fullmatch("[0-9a-f]{64}", key) or not isinstance(row, dict):
+            continue
+        updated = row.get("updated")
+        counts = _counts(row.get("counts"))
+        if type(updated) is int and 0 < updated <= now and counts.get("turns"):
+            result[key] = {"updated": updated, "counts": counts}
+    return result
+
+
 def publish(snapshot, home=None):
-    """Best effort, latest completed session only. Never called by the reader."""
+    """Serialize index updates across processes without blocking readers."""
+    try:
+        root = _home(home)
+        # A stable sibling survives replacement of the JSON file. Never unlink
+        # it: concurrent writers must all lock the same inode. Close releases
+        # the kernel lock even after a crash. Bound waits for optional metrics.
+        with _publish_lock, (root / (FILE + ".lock")).open("a+b") as stream:
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        stream.seek(0)
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.01)
+            return _publish(snapshot, root)
+    except Exception:  # noqa: BLE001 — optional diagnostics
+        return False
+
+
+def _publish(snapshot, home):
     tmp = None
     try:
         counts = _counts(snapshot)
         if not counts.get("turns"):
             return False
         root = _home(home)
+        sessions = _index(_read(root / FILE))
+        row = {"updated": int(time.time()), "counts": counts}
+        key = getattr(snapshot, "panel_key", None)
+        if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key):
+            sessions.pop(key, None)
+            sessions[key] = row
+            if len(sessions) > _SESSION_LIMIT:
+                del sessions[next(iter(sessions))]
         with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
             tmp = Path(out.name)
-            json.dump({"updated": int(time.time()), "counts": counts}, out)
+            json.dump(dict(row, sessions=sessions), out)
         os.replace(tmp, root / FILE)
         return True
     except Exception:  # noqa: BLE001 — an optional diagnostic must never break a turn
@@ -187,6 +248,7 @@ def report(home=None, threshold=20):
     updated = data.get("updated")
     return {
         "schema": "vibe-panel/1",
+        "sessions": _index(data),
         "updated": updated
         if type(updated) is int and 0 < updated <= time.time()
         else None,
