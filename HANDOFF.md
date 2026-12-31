@@ -6,7 +6,9 @@ Do not put credentials, tokens, profiles, or personal data from the Hermes
 state in this repository. Current target: **Hermes 1.1.2 / Windows 11**, with
 Linux/NAS paths tested separately on an older release.
 
-## Current working version: 0.18.0-rc1 / panel 1.7.0
+## Current working version: 0.19.0-rc1 / panel 1.7.0
+
+Recovery, GIF previews, opt-in retention and pressure retirement: see README. Compare `bench_warm_pressure.py` (synthetic only) and `bench_read.py` (live). Use `bench_vision.py --live --gif` to exercise first-frame previews. Below are 0.18 verification notes.
 
 Tested with unmodified Vibe 3.2.10 in a separate environment. A resume ticket
 recreates its private empty cwd by random token, never adopts an existing path.

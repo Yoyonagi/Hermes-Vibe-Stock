@@ -1,5 +1,10 @@
 # Vibe Stock measurements
 
+## 0.19 development
+
+Development fixture based on 57a132d plus GIF preview and benchmark-only edits; not a benchmark of final integrated binaries. Vibe 3.2.10 / Hermes 1.1.2 Windows. `bench_vision.py --live --gif`: Flash/Nano/Flash first-frame color + second image, random reference, reversed colors exact; all three cold, initial test selection restored. `bench_read.py --live queued` vs `--live parked`: 47/47 offered tools, single real read, exact answer and reasoning callbacks matched on both turns. Queued request 14.402 s + continuation 1.400 s, 2 ACP prompts, 38,892 input / 30,208 reported cache reads. Parked 13.240 s + 1.208 s, 1 ACP prompt, 21,815 input / 6,656 reported cache reads. One pair, not evidence of lower cost or a general speedup. Host waits excluded. Keep queued as default.
+`bench_warm_pressure.py`, synthetic 96 turns, 10 ms simulated shutdown and 15 ms spacing: default 32 hits, 7.04 ms mean foreground time; both switches enabled 45 hits, 0.67 ms. With no spacing, both switches still had 10.72 ms p95. These are not provider response times.
+
 ## 0.18 development: Windows 11 / Hermes 1.1.2
 
 `bench_acp.py --startup --lead 3`, disk resume off, fresh interpreter per row, separate profiles, same development bridge, no inference. One observation each; load and cache state uncontrolled. No demonstrated prewarmed speedup across versions. Seconds from request (connect), from client construction (total), and separate teardown.

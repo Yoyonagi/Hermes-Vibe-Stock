@@ -101,6 +101,8 @@ with tempfile.TemporaryDirectory(dir=os.getenv("TMPDIR")) as d:
             "".join(thought) == (m.reasoning_content or ""),
             "".join(answer) == (m.content or ""),
         )
+        assert "".join(thought) == (m.reasoning_content or "")
+        assert "".join(answer) == (m.content or "")
         thought.clear()
         answer.clear()
         print(
@@ -122,7 +124,8 @@ with tempfile.TemporaryDirectory(dir=os.getenv("TMPDIR")) as d:
             env=dict(os.environ, VIBE_HOME=str(VENV / "profile"), PYTHONPATH=""),
             text=True,
         )
-        b = json.loads(raw.splitlines()[-1])
+        subscription, b = map(json.loads, raw.strip().splitlines())
+        assert subscription["vibe_payg_enabled"] is False
         print(
             "usage",
             b["vibe_budget"]["usage_percentage"],
@@ -131,7 +134,7 @@ with tempfile.TemporaryDirectory(dir=os.getenv("TMPDIR")) as d:
         assert (
             b["vibe_budget"]["usage_percentage"] < 99
             and b["api_budget"]["usage_percentage"] == 0
-            and not any(b[x]["payg_enabled"] for x in ("api_budget", "vibe_budget"))
+            and all(b[x]["payg_enabled"] is False for x in ("api_budget", "vibe_budget"))
         )
         return b["vibe_budget"]["usage_percentage"]
 
@@ -183,6 +186,11 @@ with tempfile.TemporaryDirectory(dir=os.getenv("TMPDIR")) as d:
                 {"role": "tool", "tool_call_id": targets[path], "content": result}
             )
         r = turn()
+        stats = diagnostics.snapshot(sid)
+        print("acp_prompts", stats["acp_prompts"], "input_tokens",
+              stats["input_tokens"] if stats["input_reports"] else None,
+              "reported_cache_read_tokens",
+              stats["cached_read_tokens"] if stats["cached_read_reports"] else None)
         print("exact", r.content.strip() == expected)
         meter()
         assert r.content.strip() == expected

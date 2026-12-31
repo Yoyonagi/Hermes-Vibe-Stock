@@ -5,10 +5,18 @@ over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while usin
 the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
 committed.
 
-0.18.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+0.19.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
 [`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
+
+## 0.19.0-rc1
+
+- Distinguish locked, missing and ended sessions, sign-in outages, context overflow and compaction failures. Show validated allowance windows and reset timestamps when supplied. Grant an active native compaction at most one extra 120-second interval without resending the turn.
+- Preview embedded GIFs as a labeled first-frame PNG. Pillow is required for GIFs only. Limits: 24 MiB encoded GIF, 16,777,216 canvas pixels. The original conversation remains intact.
+- Add opt-in adaptive retention and asynchronous retirement. Defaults are unchanged. See README and BENCHMARK for limits and evidence.
+
+`HERMES_VIBE_ADAPTIVE_WARM=1` gives a session with two consecutive live hits up to 240 seconds idle and one eviction reprieve. `HERMES_VIBE_ASYNC_RETIRE=1` allows a single background retirement under pool pressure, with no queue; saturation falls back to synchronous cleanup. Neither switch changes the three-idle limit or the 15-second parked limit. Neither is required for native Vibe image or context adaptation. The plugin follows ACP occupancy reports and does not change model capacity or replay rejected prompts.
 
 ## Use
 
@@ -75,7 +83,7 @@ Check both PAYG flags and never enable API key fallback for this plugin.
 
 Run `python verify.py` on a trusted checkout first. With provider sessions idle, run `python install.py --update-provider`. It stages and verifies just the provider, saves the previous directory under `HERMES_HOME/vibe-stock-backups`, and prints an ID. Restore with `python install.py --rollback-provider ID`. Ordinary swap errors attempt restoration; do not interrupt the two renames. No CLI, login profile, panel or default model changes. Reload with `hermes plugins disable vibe-stock` then `hermes plugins enable vibe-stock --no-allow-tool-override`. Check `hermes plugins show vibe-stock`. `python verify.py --installed` compares against the current checkout, not a rolled-back version.
 
-## Operation (0.18.0)
+## Operation (0.19.0)
 
 ```text
 Hermes request -> session scope + transcript check

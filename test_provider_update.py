@@ -46,6 +46,18 @@ class ProviderUpdates(unittest.TestCase):
         with self.assertRaises(ValueError):
             install.replace_provider()
 
+    def test_upgrade_from_018(self):
+        module = self.target / "recovery.py"
+        module.unlink(missing_ok=True)
+        (self.target / "plugin.yaml").write_text(
+            "name: vibe-stock\nkind: model-provider\nversion: 0.18.0\n"
+        )
+        backup = install.replace_provider()
+        self.assertTrue(module.is_file())
+        install.replace_provider(backup.name)
+        self.assertFalse(module.exists())
+        self.assertTrue((self.target / "native_requests.py").is_file())
+
     def test_roundtrip(self):
         backup = install.replace_provider()
         self.assertEqual(self.version(), "# new")

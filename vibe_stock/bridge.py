@@ -108,6 +108,33 @@ def _split_host(text, attach):
     return "".join(host)
 
 
+GIF_PIXELS = 16_777_216
+
+
+def _gif_preview(payload):
+    """Keep the source transcript intact. Never send animation as a still silently."""
+    import io
+
+    try:
+        from PIL import Image
+    except ImportError:
+        raise ValueError("GIF preview requires Pillow; attach a PNG or JPEG frame") from None
+    if len(payload) > 24 * 1024 * 1024:
+        raise ValueError("GIF too large; attach one PNG or JPEG frame")
+    try:
+        source = io.BytesIO(base64.b64decode(payload, validate=True))
+        with Image.open(source, formats=["GIF"]) as image:
+            if image.width * image.height > GIF_PIXELS:
+                raise ValueError("GIF canvas too large")
+            with image.convert("RGBA") as frame:
+                frame.info.clear()
+                png = io.BytesIO()
+                frame.save(png, "PNG")
+                return base64.b64encode(png.getvalue()).decode("ascii")
+    except (OSError, EOFError, ValueError, SyntaxError, Image.DecompressionBombError):
+        raise ValueError("Invalid or oversized GIF; attach one PNG or JPEG frame") from None
+
+
 def _embedded_image(item):
     if item["type"] == "image":
         source = item.get("source", item)
@@ -229,8 +256,13 @@ def prepare(
                         raise ValueError(
                             "Vibe needs embedded images; no remote URL fetch"
                         )
-                    base64.b64decode(hit[2], validate=True)
-                    images.append({"type": "image", "mimeType": hit[1], "data": hit[2]})
+                    mime, data = hit.groups()
+                    if mime == "image/gif":
+                        mime, data = "image/png", _gif_preview(data)
+                        parts.append("[GIF preview: first frame only]")
+                    else:
+                        base64.b64decode(data, validate=True)
+                    images.append({"type": "image", "mimeType": mime, "data": data})
                     image_ids[url] = len(images)
                     parts.append(f"[attachment {len(images)}]")
                 else:
@@ -385,7 +417,22 @@ def failure(model, error):
     data = error.get("data")
     if not isinstance(data, dict):
         data = {}
+    from . import recovery
+
+    code = error.get("code")
+    if type(code) is int and code in recovery.GUIDANCE:
+        return recovery.GUIDANCE[code]
     raw = f"{error.get('code', '')} {data.get('status', '')} {error.get('message', '')}".lower()
+    if code == -32000:
+        return recovery.sign_in(CLI)
+    if data.get("reason") == "usage_limit":
+        return recovery.allowance(data, error.get("message"))
+    if code == -31001:
+        raw = "rate limit"
+    elif code is None:
+        for phrase, mapped in recovery.LEGACY_ERRORS.items():
+            if phrase in raw:
+                return recovery.GUIDANCE[mapped]
     if any(
         v in raw
         for v in (
@@ -398,9 +445,9 @@ def failure(model, error):
             "invalid_grant",
         )
     ):
-        return f"Sign in with {CLI} --setup using VIBE_HOME={VENV / 'profile'}"
+        return recovery.sign_in(CLI)
     if any(v in raw for v in ("quota", "allowance", "usage limit", "402")):
-        return "Check Vibe allowance and reset with hermes quota vibe. No direct API retry."
+        return recovery.allowance(data, error.get("message"))
     if "403" in raw or "forbidden" in raw:
         return "Access denied. Check model eligibility and Vibe sign-in."
     if "429" in raw or "rate limit" in raw:
@@ -962,11 +1009,21 @@ class Client(ACPClient):
                 deadline = time.monotonic() + getattr(self, "turn_timeout", timeout)
             seq += 1
             send(method=method, id=seq, params=params)
+            compacting = extended = False
             while True:
                 try:
-                    packet = inbox.get(timeout=max(0, deadline - time.monotonic()))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise queue.Empty
+                    packet = inbox.get(timeout=remaining)
                 except queue.Empty:
-                    raise TimeoutError("Vibe timed out in " + method) from None
+                    if compacting and not extended and not self.cancelled.is_set():
+                        # Wait on the same RPC once, even if progress keeps arriving.
+                        deadline += 120
+                        extended = True
+                        continue
+                    detail = " during native compaction" if compacting else ""
+                    raise TimeoutError("Vibe timed out in " + method + detail) from None
                 if isinstance(packet, PendingRead):
                     yield packet
                     deadline = time.monotonic() + getattr(self, "turn_timeout", timeout)
@@ -981,6 +1038,10 @@ class Client(ACPClient):
                     ):
                         update = packet["params"]["update"]
                         approvals.observe(update)
+                        if method == "session/prompt":
+                            phase = diagnostics.compaction_phase(update)
+                            if phase:
+                                compacting = phase == "active"
                         yield update
                 elif name and "id" in packet:
                     if name in ("session/request_permission", "elicitation/create"):
@@ -1042,7 +1103,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities=capabilities,
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.18.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.19.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(

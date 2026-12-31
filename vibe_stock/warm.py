@@ -3,6 +3,7 @@
 import atexit
 import hashlib
 import json
+import os
 import threading
 import time
 from contextlib import ExitStack, contextmanager
@@ -118,6 +119,7 @@ def delta(mark, messages, *, parked=False):
 
 
 class Lease:
+    key: Any = None
     owner: Any
     metrics: Turn
     timer: threading.Timer
@@ -126,6 +128,8 @@ class Lease:
     has_summary: bool = False
     last_context: tuple[int, int] | None = None
     until: float = 0.0
+    live_hits = 0
+    second_chance = False
 
     def __init__(self):
         self.stack = ExitStack()
@@ -172,6 +176,12 @@ class Lease:
         self.stack.close()
 
     def retire(self):
+        try:
+            self._retire()
+        finally:
+            _forget(self.key, self)
+
+    def _retire(self):
         # Publish only after a completed idle child's clean shutdown.
         store, self.store = self.store, None
         healthy = self.parked is None and store and self.owner.proc.poll() is None
@@ -181,13 +191,61 @@ class Lease:
             and self.owner.proc.poll() == 0
             and not self.owner.cancelled.is_set()
         ):
-            store.save(self.session["sessionId"], self.mark, self.turns)
+            # A new claim can overtake shutdown. Serialize only the final
+            # ticket transaction with claims, never child teardown or prompts.
+            with _ticket_gate(self.key):
+                with lock:
+                    current = _latest.get(self.key) is self
+                if current:
+                    store.save(self.session["sessionId"], self.mark, self.turns)
 
 
 lock = threading.Lock()
 idle = {}
 TTL = 120
 LIMIT = 3
+_worker = None
+# Contains only active turns and in-flight retirements. Idle entries are
+# tracked by idle itself. A later checkout supersedes either generation.
+_latest = {}
+_gates = tuple(threading.Lock() for _ in range(32))
+
+
+def _ticket_gate(key):
+    return _gates[hash(key) % len(_gates)]
+
+
+def _forget(key, generation):
+    with lock:
+        if _latest.get(key) is generation:
+            del _latest[key]
+
+
+def _detach(key):
+    # Called under lock, before any competing checkout can miss the lease.
+    item = idle.pop(key)
+    item.key = key
+    _latest[key] = item
+    return item
+
+
+def _offload(item):
+    # Called under lock. One extra child, zero backlog; saturation or
+    # failure to create a thread falls back to synchronous retirement.
+    global _worker
+    if (
+        item.parked is not None
+        or os.environ.get("HERMES_VIBE_ASYNC_RETIRE") != "1"
+        or (_worker is not None and _worker.is_alive())
+    ):
+        return False
+    try:
+        worker = threading.Thread(target=item.retire, name="vibe-retire", daemon=False)
+        worker.start()
+    except RuntimeError:
+        return False
+    _worker = worker
+    return True
 
 
 def _available(item):
@@ -215,7 +273,7 @@ def expire(key, item, generation):
     with lock:
         if idle.get(key) is not item or item.turns != generation:
             return
-        idle.pop(key)
+        _detach(key)
     item.retire()
 
 
@@ -230,11 +288,16 @@ def abort_parked(host):
 
 def drain():
     with lock:
-        items = list(idle.values())
-        idle.clear()
-    for item in items:
-        item.timer.cancel()
-        item.retire()
+        items = [_detach(k) for k in list(idle)]
+        worker = _worker
+    # Stop timers first. Even a failed teardown must not strand the other
+    # children or prevent joining the pressure worker.
+    with ExitStack() as cleanup:
+        if worker is not None and worker is not threading.current_thread():
+            cleanup.callback(worker.join)
+        for item in reversed(items):
+            item.timer.cancel()
+            cleanup.callback(item.retire)
 
 
 atexit.register(drain)
@@ -242,9 +305,20 @@ atexit.register(drain)
 
 @contextmanager
 def lease(key, messages, *, sid=None, store=None):
+    generation = object()
+    try:
+        yield from _lease(key, messages, sid, store, generation)
+    finally:
+        if key:
+            _forget(key, generation)
+
+
+def _lease(key, messages, sid, store, generation):
     metrics = Turn(sid)
     tag = digest(sid) if sid else None
     with lock:
+        if key:
+            _latest[key] = generation
         item = idle.pop(key, None)
         # A new model, toolset or effort cannot receive results for the old
         # prompt. Release only idle waiters belonging to this conversation.
@@ -281,7 +355,11 @@ def lease(key, messages, *, sid=None, store=None):
         metrics.summary = summary_marker(messages)
         item.has_summary = metrics.summary is not None
         if store and key:
-            item.claim = store.claim(messages)
+            with _ticket_gate(key):
+                with lock:
+                    current = _latest.get(key) is generation
+                if current:
+                    item.claim = store.claim(messages)
     item.mark = None
     item.store = store if store and store.key == key and not item.has_summary else None
     item.session_tag = tag
@@ -324,6 +402,14 @@ def lease(key, messages, *, sid=None, store=None):
         item.close()
         return
     lifetime = min(TTL, 15) if item.parked is not None else TTL
+    item.live_hits = item.live_hits + 1 if tail and metrics.counts["warm_hits"] else 0
+    item.second_chance = (
+        item.parked is None
+        and item.live_hits >= 2
+        and os.environ.get("HERMES_VIBE_ADAPTIVE_WARM") == "1"
+    )
+    if item.second_chance:
+        lifetime = min(2 * TTL, 240)
     item.until = time.monotonic() + lifetime
     item.timer = threading.Timer(lifetime, expire, args=(key, item, item.turns))
     item.timer.daemon = True
@@ -331,25 +417,42 @@ def lease(key, messages, *, sid=None, store=None):
     with lock:
         # Don't evict an existing lease or strand a child if Windows cannot
         # create another timer thread. Never close a connection under lock.
+        failed = _latest.get(key) is not generation
         try:
-            item.timer.start()
+            if not failed:
+                item.timer.start()
         except RuntimeError:
             failed = True
-        else:
-            failed = False
-            old = idle.pop(key, None)
+        if not failed:
+            old = None
             idle[key] = item
             if len(idle) > LIMIT:
                 victim = next(
                     (k for k, other in idle.items() if other.parked is None),
                     next(iter(idle)),
                 )
-                old = idle.pop(victim)
+                # Protect a proven live hit once, never at the expense of a
+                # parked waiter, another hot child or the newly admitted item.
+                if idle[victim].second_chance:
+                    idle[victim].second_chance = False
+                    victim = next(
+                        (
+                            k
+                            for k, other in idle.items()
+                            if k not in (key, victim)
+                            and other.parked is None
+                            and not other.second_chance
+                        ),
+                        victim,
+                    )
+                old = _detach(victim)
+                old.timer.cancel()
+                if _offload(old):
+                    old = None
     if failed:
         item.close()
         return
     if park_host is not None and (park_host.cancelled.is_set() or park_host.is_closed):
         abort_parked(park_host)
     if old:
-        old.timer.cancel()
         old.retire()

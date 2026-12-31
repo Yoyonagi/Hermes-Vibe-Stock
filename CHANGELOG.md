@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.0-rc1
+
+- Distinguish locked, missing and ended sessions, sign-in outages, context overflow and compaction failures. Show validated allowance windows and reset timestamps when supplied. Grant an active native compaction at most one extra 120-second interval without resending the turn.
+- Preview embedded GIFs as a labeled first-frame PNG. Pillow is required for GIFs only. Limits: 24 MiB encoded GIF, 16,777,216 canvas pixels. The original conversation remains intact.
+- Add opt-in adaptive retention and asynchronous retirement. Defaults are unchanged. See README and BENCHMARK for limits and evidence.
+
+
 ## 0.18.0-rc1
 
 - Restore the matching isolated working directory for one-shot disk resumes.

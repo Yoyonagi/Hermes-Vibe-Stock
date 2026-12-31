@@ -25,6 +25,26 @@ def snapshot(sid):
         return dict(_sessions[key][0]) if key in _sessions else {}
 
 
+def compaction_phase(event):
+    """Normalize ACP compaction updates and the older native tool events."""
+    kind = event.get("sessionUpdate")
+    title = event.get("title") if kind in ("tool_call", "tool_call_update") else None
+    if kind not in ("compaction_update", "compaction_summary_chunk") and title not in (
+        "Compacting conversation history...",
+        "Compacted conversation history",
+        "Compaction failed",
+    ):
+        return None
+    status = event.get("status")
+    if title == "Compaction failed" or status in ("failed", "cancelled", "aborted"):
+        return "failed"
+    if status == "completed" and (
+        kind == "compaction_update" or title == "Compacted conversation history"
+    ):
+        return "completed"
+    return "active"
+
+
 class Turn:
     def __init__(self, sid):
         self.key = _key(sid)
@@ -84,24 +104,12 @@ class Turn:
                 and 0 < size < 2**53
             ):
                 self.context = (used, size)
-        title = (
-            event.get("title") if kind in ("tool_call", "tool_call_update") else None
-        )
-        if kind in ("compaction_update", "compaction_summary_chunk") or title in (
-            "Compacting conversation history...",
-            "Compacted conversation history",
-            "Compaction failed",
-        ):
-            status = event.get("status")
-            if title == "Compaction failed" or status in (
-                "failed",
-                "cancelled",
-                "aborted",
-            ):
+        phase = compaction_phase(event)
+        if phase:
+            if phase == "failed":
                 self.compaction_failed = True
-            elif status == "completed" and (
-                kind == "compaction_update" or title == "Compacted conversation history"
-            ):
+                self.compacting = False
+            elif phase == "completed":
                 keys = ("compactionId", "toolCallId", "eventId", "id")
                 ident = next((event[k] for k in keys if event.get(k) is not None), None)
                 if isinstance(ident, (str, int)) and not isinstance(ident, bool):

@@ -22,7 +22,8 @@ def meter():
         env=dict(os.environ, VIBE_HOME=str(VENV / "profile"), PYTHONPATH=""),
         text=True,
     )
-    b = json.loads(raw.splitlines()[-1])
+    subscription, b = map(json.loads, raw.strip().splitlines())
+    assert subscription["vibe_payg_enabled"] is False
     print(
         "usage",
         b["vibe_budget"]["usage_percentage"],
@@ -31,7 +32,7 @@ def meter():
     assert (
         b["vibe_budget"]["usage_percentage"] < 99
         and b["api_budget"]["usage_percentage"] == 0
-        and not any(b[x]["payg_enabled"] for x in ("api_budget", "vibe_budget"))
+        and all(b[x]["payg_enabled"] is False for x in ("api_budget", "vibe_budget"))
     )
     return b["vibe_budget"]["usage_percentage"]
 
@@ -47,13 +48,21 @@ if __name__ == "__main__":
         description="Live paid ACP multimodal and model-switch probe with synthetic data"
     )
     parser.add_argument("--live", required=True, action="store_true")
-    parser.parse_args()
+    parser.add_argument("--gif", action="store_true", help="Use a two-frame GIF on the left")
+    args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Assertions required")
     colors = random.SystemRandom().sample(
         ["red", "blue", "yellow", "black", "white"], 2
     )
     left, right = map(solid, colors)
+    if args.gif:
+        out = io.BytesIO()
+        Image.new("RGB", (192, 192), colors[0]).save(
+            out, "GIF", save_all=True, duration=100,
+            append_images=[Image.new("RGB", (192, 192), colors[1])],
+        )
+        left = base64.b64encode(out.getvalue()).decode("ascii")
     secret = uuid.uuid4().hex[:8]
     sid = "vision-check-" + str(uuid.uuid4())
     token = _SESSION_ID.set(sid)
@@ -72,7 +81,7 @@ if __name__ == "__main__":
                     "type": "image",
                     "source": {
                         "type": "base64",
-                        "media_type": "image/png",
+                        "media_type": "image/gif" if args.gif else "image/png",
                         "data": left,
                     },
                 },
