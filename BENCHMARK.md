@@ -1,5 +1,34 @@
 # Vibe Stock measurements
 
+## 0.23 audit — Windows 11, stock 3.2.10, provider 0.22 RC1
+
+Fresh processes, Flash (`mistral-5-0-flash`), low thinking, synthetic input,
+no tool calls. CLI: `vibe --model mistral-5-0-flash --thinking low --max-turns 1
+--time-limit 80 --output streaming --output-dir <temporary> -p <prompt>`.
+Provider: `profile.create_client` through `client.events` with a fresh session
+and no tools; no Desktop render or Python import time. Short prompt: `Reply
+with exactly the two words: copper harbor`. Long prompt: `Project code: copper
+harbor.` then 250 lines `Round {i}: check batch {3*i} and return no status.`
+(i from 0), then `Reply with only the exact project code.` All six exact.
+
+| Order | Input tokens | Output tokens | Answer observed (s) | Peak child RSS (MiB) |
+|---|---:|---:|---:|---:|
+| CLI short | 6648 | 18 | 5.43 | 265.3 |
+| Provider short | 6184 | 4 | 6.91 | 260.2 |
+| Provider short | 6178 | 22 | 5.87 | 260.3 |
+| CLI short | 6646 | 20 | 5.35 | 267.5 |
+| Provider long | 9429 | 53 | 6.51 | 260.7 |
+| CLI long | 9903 | 19 | 5.39 | 273.0 |
+
+CLI emits a full assistant message; provider measures the first answer chunk.
+This is not a matched token-stream speed test. Native system context differs;
+these figures do not isolate protocol overhead. Child RSS sampled every 120 ms
+excludes the parent; no tracked child remained after drain. Each run increased
+subscription usage, API usage remained zero and PAYG was disabled. The longer
+input is one prompt, not a long conversation. See the 0.21 audit for warm reuse
+and tool workloads; neither dimension was compared head-to-head here.
+
+
 ## 0.21 audit — 0.20 RC1 provider on Windows, Hermes 1.1.2 / stock 3.2.10
 
 Live Flash, synthetic content only. One sample per condition; not a controlled

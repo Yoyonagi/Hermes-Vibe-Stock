@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.23.0-rc1
+
+Panel 1.10 adds profile controls for client prewarming, predictive picker warmup, adaptive retention, background retirement and local read handoff. Environment variables take precedence. Check the stock Vibe pin against PyPI manually or opt into automatic checks. A newer release is unverified, never installed automatically.
+
 ## 0.22.0-rc1
 
 Panel 1.9 shows the focused chat’s last completed provider turn: cold, warm, restored or failed, plus compaction, first visible answer latency and output per second of provider time when reported. This is not streaming generation speed or per-chat billing. Requires both provider and panel updates; older snapshots keep their existing totals.

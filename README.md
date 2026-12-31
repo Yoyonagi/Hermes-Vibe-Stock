@@ -5,7 +5,7 @@ over ACP. Keeps Hermes's conversation, tools, approvals and reasoning while usin
 the Vibe subscription. Source only — no credentials, profiles, virtual environments or logs are
 committed.
 
-0.22.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
+0.23.0-rc1 targets Hermes 1.1.2 (Windows 11, Python 3.14). For full status, architecture notes and next steps for another agent, read
 [`HANDOFF.md`](HANDOFF.md). Linux/NAS paths are
 implemented and offline-tested; the chat-only NAS runbook is
 [`CHAT_INSTALL.md`](CHAT_INSTALL.md) and was verified on the SFW NAS profile with 0.5.0, not 0.8.0.
@@ -124,7 +124,19 @@ and Desktop afterwards. Never interrupt a swap: ordinary exceptions trigger
 restoration but a power loss or process kill is not transactional. The updater
 leaves the login profile in place. Use separate environments per profile.
 
-## Operation (0.22.0)
+## Operation (0.23.0)
+
+Panel 1.10 adds profile controls for client prewarming, predictive picker warmup, adaptive retention, background retirement and local read handoff. Environment variables take precedence. Check the stock Vibe pin against PyPI manually or opt into automatic checks. A newer release is unverified, never installed automatically.
+
+Update both provider and panel. Changes apply on the next relevant operation;
+they do not terminate existing sessions. Reset a preference to restore its default.
+From the explicitly selected profile, `hermes vibe-panel --set-option reads auto`
+enables adaptive reads; replace `auto` with `default` to reset. Settings live in
+`vibe-stock-settings.json` in that profile. No authentication or model changes.
+`hermes vibe-panel --check-runtime` requests metadata from PyPI, not inference.
+The cache expires after 24 hours; failed checks back off for 15 minutes. The
+comparison is with the tested pin, not a local installation scan. Automatic
+checks are off by default. See BENCHMARK.md for CLI vs provider measurements.
 
 Panel 1.9 shows the focused chat’s last completed provider turn: cold, warm, restored or failed, plus compaction, first visible answer latency and output per second of provider time when reported. This is not streaming generation speed or per-chat billing. Requires both provider and panel updates; older snapshots keep their existing totals. A tool-only or failed turn clears missing measurements instead of showing the preceding answer. A parked read can span two provider turns; the rate includes the earlier segment but excludes the intervening host wait.
 

@@ -1154,7 +1154,7 @@ class Client(ACPClient):
                 "initialize",
                 protocolVersion=1,
                 clientCapabilities=capabilities,
-                clientInfo={"name": "hermes-vibe-stock", "version": "0.22.0"},
+                clientInfo={"name": "hermes-vibe-stock", "version": "0.23.0"},
             )
             session = resume.open_session(call, initialized, cwd, servers, resume_id)
             self.notify = lambda: send(
@@ -1224,7 +1224,7 @@ class Client(ACPClient):
             tools,
             choice,
         )
-        park_mode = os.environ.get("HERMES_VIBE_PARK_READS")
+        park_mode = panel.preference("reads")
         park = bool(
             key
             and tools

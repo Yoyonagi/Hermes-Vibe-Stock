@@ -6,19 +6,27 @@ import re
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 
-def _read(path):
+def _read(path, *, strict=False):
     try:
         with path.open("rb") as stream:
             raw = stream.read(1024 * 1024 + 1)
         data = json.loads(raw) if len(raw) <= 1024 * 1024 else None
         if isinstance(data, dict):
             return data
-    except (OSError, ValueError, RecursionError):
+        if strict:
+            raise ValueError("Invalid settings")
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError, RecursionError) as exc:
+        if strict:
+            if isinstance(exc, OSError):
+                raise
+            raise ValueError("Invalid settings") from None
     return {}
 
 
@@ -156,15 +164,15 @@ def _counts(data):
 
 def _home(home):
     if home is None:
-        home = os.environ.get("HERMES_HOME")
-        if not home:
-            try:
-                from hermes_constants import get_hermes_home
-
-                home = get_hermes_home()
-            except ImportError:
+        try:
+            from hermes_constants import get_hermes_home
+        except ImportError:
+            home = os.environ.get("HERMES_HOME")
+            if not home:
                 base = os.environ.get("LOCALAPPDATA" if os.name == "nt" else "HOME")
                 home = Path(base, "hermes" if os.name == "nt" else ".hermes")
+        else:
+            home = get_hermes_home()  # Includes context-local profile overrides.
     return Path(home)
 
 
@@ -190,58 +198,41 @@ def _index(data):
     return result
 
 
-def publish(snapshot, home=None):
-    """Serialize index updates across processes without blocking readers."""
-    try:
-        root = _home(home)
-        # A stable sibling survives replacement of the JSON file. Never unlink
-        # it: concurrent writers must all lock the same inode. Close releases
-        # the kernel lock even after a crash. Bound waits for optional metrics.
-        with _publish_lock, (root / (FILE + ".lock")).open("a+b") as stream:
-            deadline = time.monotonic() + 1.0
-            while True:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
+@contextmanager
+def _locked(path):
+    if path.is_symlink():
+        raise OSError("Invalid lock")
+    # A stable sibling survives replacement of the JSON file. Never unlink
+    # it: concurrent writers must all lock the same inode. Close releases
+    # the kernel lock even after a crash. Bound waits for optional metrics.
+    with _publish_lock, path.open("a+b") as stream:
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-                        stream.seek(0)
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        return False
-                    time.sleep(0.01)
-            return _publish(snapshot, root)
-    except Exception:  # noqa: BLE001 — optional diagnostics
-        return False
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError from None
+                time.sleep(0.01)
+        yield
 
 
-def _publish(snapshot, home):
+def _atomic_write(path, data):
     tmp = None
     try:
-        counts = _counts(snapshot)
-        if not counts.get("turns"):
-            return False
-        root = _home(home)
-        sessions = _index(_read(root / FILE))
-        row = {"updated": int(time.time()), "counts": counts}
-        key = getattr(snapshot, "panel_key", None)
-        if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key):
-            sessions.pop(key, None)
-            sessions[key] = row
-            if len(sessions) > _SESSION_LIMIT:
-                del sessions[next(iter(sessions))]
-        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
             tmp = Path(out.name)
-            json.dump(dict(row, sessions=sessions), out)
-        os.replace(tmp, root / FILE)
-        return True
-    except Exception:  # noqa: BLE001 — an optional diagnostic must never break a turn
-        return False
+            json.dump(data, out)
+        os.replace(tmp, path)
     finally:
         if tmp is not None:
             try:
@@ -250,12 +241,92 @@ def _publish(snapshot, home):
                 pass
 
 
-def report(home=None, threshold=20):
+def publish(snapshot, home=None):
+    """Serialize index updates across processes without blocking readers."""
+    try:
+        root = _home(home)
+        with _locked(root / (FILE + ".lock")):
+            return _publish(snapshot, root)
+    except Exception:  # noqa: BLE001 — optional diagnostics
+        return False
+
+
+def _publish(snapshot, root):
+    counts = _counts(snapshot)
+    if not counts.get("turns"):
+        return False
+    sessions = _index(_read(root / FILE))
+    row = {"updated": int(time.time()), "counts": counts}
+    key = getattr(snapshot, "panel_key", None)
+    if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key):
+        sessions.pop(key, None)
+        sessions[key] = row
+        if len(sessions) > _SESSION_LIMIT:
+            del sessions[next(iter(sessions))]
+    _atomic_write(root / FILE, dict(row, sessions=sessions))
+    return True
+
+
+_OPTIONS = {
+    "prewarm": ("HERMES_VIBE_PREWARM", "1"),
+    "picker": ("HERMES_VIBE_PICKER_WARM", "0"),
+    "adaptive": ("HERMES_VIBE_ADAPTIVE_WARM", "0"),
+    "retire": ("HERMES_VIBE_ASYNC_RETIRE", "0"),
+    "reads": ("HERMES_VIBE_PARK_READS", "0"),
+}
+_SETTINGS = "vibe-stock-settings.json"
+
+
+def _valid(key, value):
+    return key in _OPTIONS and (value in ("0", "1") or (key == "reads" and value == "auto"))
+
+
+def _effective(key, saved):
+    name, default = _OPTIONS[key]
+    value = os.environ.get(name)
+    if value is not None:
+        return {"value": value if _valid(key, value) else "0", "source": "env"}
+    if _valid(key, saved.get(key)):
+        return {"value": saved[key], "source": "profile"}
+    return {"value": default, "source": "default"}
+
+
+def preference(key):
+    return _effective(key, _saved(_home(None)))["value"]
+
+
+def _saved(root, *, strict=False):
+    path = root / _SETTINGS
+    if path.is_symlink():
+        return {}
+    return {k: v for k, v in _read(path, strict=strict).items() if _valid(k, v)}
+
+
+def set_option(key, value, home=None):
+    if key not in _OPTIONS or (value != "default" and not _valid(key, value)):
+        raise ValueError("Invalid option")
+    root = _home(home)
+    path = root / _SETTINGS
+    with _locked(root / (_SETTINGS + ".lock")):
+        if path.is_symlink():
+            raise OSError("Invalid settings path")
+        saved = _saved(root, strict=True)
+        if value == "default":
+            saved.pop(key, None)
+        else:
+            saved[key] = value
+        _atomic_write(path, saved)
+
+
+def report(home=None, threshold=20, *, refresh=False):
     root = _home(home)
     data = _read(root / FILE)
+    saved = _saved(root)
     updated = data.get("updated")
     return {
         "schema": "vibe-panel/1",
+        "runtime": runtime_report(root, refresh=refresh),
+        "settings": {key: _effective(key, saved) for key in _OPTIONS},
         "sessions": _index(data),
         "updated": updated
         if type(updated) is int and 0 < updated <= time.time()
@@ -263,3 +334,88 @@ def report(home=None, threshold=20):
         "counts": _counts(data.get("counts")),
         "allowance": allowance(root, threshold=threshold),
     }
+
+
+_RUNTIME_PIN = "3.2.10"
+
+
+def _runtime_version(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", value):
+        return tuple(map(int, value.split(".")))
+    return None
+
+
+def _runtime_latest():
+    # Direct TLS: no proxy credentials, cookies, netrc lookup or redirect handler.
+    from http.client import HTTPException, HTTPSConnection
+
+    try:
+        client = HTTPSConnection("pypi.org", timeout=4)
+        try:
+            client.request("GET", "/pypi/mistral-vibe/json")
+            response = client.getresponse()
+            if response.status != 200:
+                return None
+            limit = 4 * 1024 * 1024
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                return None
+            version = json.loads(raw)["info"]["version"]
+            return version if _runtime_version(version) else None
+        finally:
+            client.close()
+    except (HTTPException, OSError, ValueError, RecursionError, KeyError, TypeError):
+        return None
+
+
+def _runtime_cached(path, now):
+    import stat
+
+    try:
+        meta = path.lstat()
+        if stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_size <= 512:
+            with path.open("rb") as stream:
+                data = json.loads(stream.read(513))
+            checked, latest = data["checked"], data["latest"]
+            if type(checked) is int and 0 < checked <= now:
+                if latest is None or _runtime_version(latest):
+                    return latest, checked
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None, None
+
+
+def _runtime_save(path, latest, checked):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as out:
+            tmp = Path(out.name)
+            out.write(json.dumps({"latest": latest, "checked": checked}).encode())
+        os.replace(tmp, path)
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def runtime_report(home=None, refresh=False):
+    """Report availability, not compatibility. Only explicit checks contact PyPI."""
+    path = _home(home) / "vibe-stock-runtime.json"
+    now = int(time.time())
+    latest, checked = _runtime_cached(path, now)
+    # Manual refresh bypasses the daily TTL, but not a failed check's cooldown.
+    if refresh is True and (checked is None or latest is not None or now - checked >= 900):
+        latest = _runtime_latest()
+        checked = now = int(time.time())
+        _runtime_save(path, latest, checked)
+    if checked is None:
+        state = "unchecked"
+    elif now - checked >= (900 if latest is None else 86400):
+        state = "stale"
+    elif latest is None:
+        state = "unavailable"
+    else:
+        state = "newer" if _runtime_version(latest) > _runtime_version(_RUNTIME_PIN) else "current"
+    return {"pin": _RUNTIME_PIN, "latest": latest, "state": state, "checked": checked}

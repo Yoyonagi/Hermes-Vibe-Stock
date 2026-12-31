@@ -3,12 +3,12 @@
 import atexit
 import hashlib
 import json
-import os
 import threading
 import time
 from contextlib import ExitStack, contextmanager
 from typing import Any
 
+from . import panel
 from .diagnostics import Turn
 from .handoff import Handoff, _read_failed
 
@@ -269,7 +269,7 @@ def _offload(item):
     global _worker
     if (
         item.parked is not None
-        or os.environ.get("HERMES_VIBE_ASYNC_RETIRE") != "1"
+        or panel.preference("retire") != "1"
         or (_worker is not None and _worker.is_alive())
     ):
         return False
@@ -440,7 +440,7 @@ def _lease(key, messages, sid, store, generation):
     item.second_chance = (
         item.parked is None
         and item.live_hits >= 2
-        and os.environ.get("HERMES_VIBE_ADAPTIVE_WARM") == "1"
+        and panel.preference("adaptive") == "1"
     )
     if item.second_chance:
         lifetime = min(2 * TTL, 240)

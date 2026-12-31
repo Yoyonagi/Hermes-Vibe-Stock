@@ -27,11 +27,11 @@ def catalog(force_refresh=False):
 
 def _picker_catalog(force_refresh=False):
     # Catalog lookup is an early signal, not proof of a model selection.
-    import os
+    from . import panel
 
     ids = catalog(force_refresh)
-    if (ids and os.environ.get("HERMES_VIBE_PICKER_WARM") == "1"
-            and os.environ.get("HERMES_VIBE_PREWARM", "1") == "1"):
+    if (ids and panel.preference("picker") == "1"
+            and panel.preference("prewarm") == "1"):
         from . import warm
         from .bridge import prewarm
 
@@ -63,9 +63,9 @@ class Stock(ProviderProfile):
         return ({}, {"reasoning_effort": target}) if target else ({}, {})
 
     def create_client(self, **kwargs):
-        import os
+        from . import panel
 
-        if os.environ.get("HERMES_VIBE_PREWARM", "1") == "1":
+        if panel.preference("prewarm") == "1":
             from . import warm
             from .bridge import prewarm
 

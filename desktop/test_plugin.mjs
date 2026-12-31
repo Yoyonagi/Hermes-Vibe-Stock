@@ -6,29 +6,39 @@ import vm from "node:vm";
 const source = readFileSync(new URL("plugin.js", import.meta.url), "utf8");
 const owner = {connectionId:"here", profile:"bot"};
 let routes = [{...owner, targetProfile:"local"}];
+let focus=owner, calls=0;
 let request, query, data, payload, state, previous, cleanup;
 const sid = "private-a";
 const key = createHash("sha256").update("vibe-panel:" + sid).digest("hex");
 const parts = {};
 const sdk = {
   host: {
-    state:{focusedSessionOwner:owner, focusedStoredSessionId:sid, focusedSessionId:"runtime"}, profileRoutes:async()=>routes,
+    state:{focusedSessionOwner:{get:()=>focus}, focusedStoredSessionId:sid, focusedSessionId:"runtime"}, profileRoutes:async()=>routes,
     requestProfile:async (...args)=>{
-      request=args;
+      calls++; request=args;
       return {code:0,output:"diagnostic\n"+JSON.stringify(payload)+"\n"};
     },
   },
   useState:init=>[state ?? init, value=>state=value],
-  useEffect:(effect,[id])=>{if(previous!==id){cleanup?.();previous=id;cleanup=effect()}},
+  useEffect:(effect,deps)=>{
+    if(deps.length>1) return void effect(); // exercise repeat effects without remounting
+    const [id]=deps;
+    if(previous!==id){cleanup?.();previous=id;cleanup=effect()}
+  },
+  queryClient:{cancelQueries:async()=>{}, setQueryData:(k,v)=>{
+    if(JSON.stringify(k)===JSON.stringify(query.queryKey)) data=v;
+  },invalidateQueries:async()=>{}},
   useQuery:opts=>{query=opts;return {data}}, useValue:x=>x?.get ? x.get() : x,
   atom:v=>({get:()=>v,set:n=>v=n}), PANES_AREA:"panes", STATUSBAR_AREAS:{right:"chip"},
   jsx:(type, props)=>typeof type==="function" ? type(props) : {type,...props},
 };
 const body = source.replace(/import[^;]+;/g, str=>str.replace("import", "const").replace(/from .+;/,"=sdk;"))
                    .replace("export default", "plugin =");
-const ctx={sdk,plugin:null,crypto:webcrypto,TextEncoder};
+let now=Date.now();
+const ctx={sdk,plugin:null,crypto:webcrypto,TextEncoder,Date:class extends Date {static now(){return now;}}};
 vm.runInNewContext(body,ctx);
-ctx.plugin.register({storage:{get:()=>10},register:p=>parts[p.area]=p});
+const storage=new Map([["threshold",10]]);
+ctx.plugin.register({storage,register:p=>parts[p.area]=p});
 assert.equal(ctx.plugin.id,"vibe-panel");
 assert.equal(parts.panes.title,"Vibe diagnostics");
 const row={counts:{turns:123,secret:"PRIVATE"}};
@@ -117,4 +127,102 @@ assert.deepEqual(Object.keys(data.counts),[]);
 assert.equal(data.allowance.remaining,5);
 routes.push(routes[0]);
 await assert.rejects(query.queryFn());
+routes.pop();
+function controls(node=parts.panes.render()) {
+  if(Array.isArray(node)) return node.flatMap(controls);
+  if(!node || typeof node!=="object") return [];
+  return [node,...controls(node.children ?? null)];
+}
+const select=name=>controls().find(n=>n["aria-label"]===name);
+const change=value=>({target:{value}});
+assert.equal(select("Prewarm"),undefined);
+payload.settings={prewarm:{value:"1",source:"default"},picker:{value:"0",source:"env"},
+  adaptive:{value:"0",source:"profile"},retire:{value:"1",source:"profile"},reads:{value:"0",source:"default"},
+  PRIVATE:{value:"PRIVATE",source:"PRIVATE"}};
+await refresh();
+assert.ok(select("Prewarm"));
+assert.equal(select("Prewarm").value,"default");
+assert.equal(select("Picker warmup").disabled,true);
+assert.doesNotMatch(latest(),/PRIVATE/);
+const before=calls;
+await select("Prewarm").onChange(change("auto"));
+assert.equal(calls,before);
+payload.settings.reads={value:"auto",source:"profile"};
+const reads=select("Park reads");
+const pending=reads.onChange(change("auto"));
+assert.ok(select("Prewarm").disabled);
+await reads.onChange(change("1"));
+await pending;
+assert.equal(calls,before+1);
+assert.equal(request[2].argv.join(" "),"--profile local vibe-panel --threshold 10 --set-option reads auto");
+assert.equal(select("Park reads").value,"auto");
+payload.settings.reads={value:"0",source:"default"};
+await select("Park reads").onChange(change("default"));
+assert.equal(request[2].argv.slice(-3).join(" "),"--set-option reads default");
+const stale=select("Prewarm");
+focus={...owner,profile:"other"};
+assert.equal(select("Prewarm"),undefined);
+await stale.onChange(change("0"));
+focus=owner;
+routes[0].targetProfile="changed";
+await select("Prewarm").onChange(change("0"));
+assert.equal(calls,before+2);
+assert.match(latest(),/could not/i);
+routes[0].targetProfile="local";
+const check=()=>controls().find(n=>n.children==="Check PyPI now");
+const toggle=()=>controls().find(n=>n.type==="checkbox");
+const tick=()=>new Promise(resolve=>setTimeout(resolve,10));
+payload.runtime={pin:"3.2.10",latest:null,state:"unchecked",checked:null};
+await refresh();
+const idle=calls;
+assert.ok(check());
+assert.equal(toggle().checked,false);
+latest();await tick();assert.equal(calls,idle);
+payload.runtime={pin:"3.2.10",latest:"3.2.11",state:"newer",checked:1780000000};
+await check().onClick();
+assert.equal(request[2].argv.join(" "),"--profile local vibe-panel --threshold 10 --check-runtime");
+assert.match(latest(),/3.2.11/);
+assert.match(latest(),/compatibility not verified/i);
+toggle().onChange({target:{checked:true}});
+assert.equal(toggle().checked,true);
+await tick();assert.equal(calls,idle+1);
+payload.runtime.state="stale";
+await refresh();
+const staleCalls=calls;
+latest();latest();await tick();latest();await tick();
+assert.equal(calls,staleCalls+1);
+now+=899999;
+latest();await tick();assert.equal(calls,staleCalls+1);
+now+=1;
+latest();latest();await tick();assert.equal(calls,staleCalls+2);
+payload.runtime.state="current";
+await refresh();
+const warmCalls=calls;
+now+=86400000;
+latest();await tick();assert.equal(calls,warmCalls);
+payload.runtime.state="stale";
+await refresh();
+const expiredCalls=calls;
+latest();await tick();assert.equal(calls,expiredCalls+1);
+assert.equal(request[2].argv.at(-1),"--check-runtime");
+assert.doesNotMatch(JSON.stringify([...storage]),/private-a|bot|local/);
+focus={profile:"another"};
+sdk.host.request=async(method,args)=>sdk.host.requestProfile(null,method,args);
+await refresh();
+assert.equal(toggle().checked,false);
+assert.equal(request[2].argv.join(" "),"--profile another vibe-panel --threshold 10");
+payload.runtime={pin:"3.2.10",latest:"PRIVATE",state:"newer",checked:null};
+await check().onClick();
+assert.doesNotMatch(latest(),/PRIVATE/);
+delete payload.runtime;
+await check().onClick();
+assert.match(latest(),/could not/i);
+assert.ok(check());
+sdk.host.request=async()=>{throw Error("PRIVATE")};
+await check().onClick();
+assert.match(latest(),/could not/i);
+assert.doesNotMatch(latest(),/PRIVATE/);
+focus=null;
+assert.equal(check(),undefined);
+assert.equal(query.enabled,false);
 console.log("Desktop contract passed");
